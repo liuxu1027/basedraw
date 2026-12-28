@@ -910,3 +910,155 @@ export function buildFollowMeMesh(
     center: [cx, cy, cz],
   };
 }
+
+export interface ExtendSegment3D {
+  a: THREE.Vector3;
+  b: THREE.Vector3;
+  nodeId?: string;
+}
+
+export interface ExtendCandidate {
+  nodeId: string;
+  endKind: 'start' | 'end';
+  fromPoint: THREE.Vector3;
+  toPoint: THREE.Vector3;
+  distance: number;
+  targetNodeId?: string;
+  is3D: boolean;
+}
+
+/**
+ * Closest point intersection between a forward ray (origin + t * dir, t > 0)
+ * and a finite 3D line segment [segA, segB].
+ */
+export function rayToSegmentIntersection3D(
+  origin: THREE.Vector3,
+  dir: THREE.Vector3,
+  segA: THREE.Vector3,
+  segB: THREE.Vector3,
+  maxSkew = 0.035
+): { t: number; u: number; point: THREE.Vector3; skew: number } | null {
+  const d = dir.clone().normalize();
+  if (d.lengthSq() < 0.5) return null;
+  const v = segB.clone().sub(segA);
+  const c = v.lengthSq();
+  if (c < 1e-10) return null;
+
+  const w0 = origin.clone().sub(segA);
+  const a = 1; // d is normalized
+  const b = d.dot(v);
+  const denom = a * c - b * b;
+  if (Math.abs(denom) < 1e-8) return null;
+
+  const dDotW0 = d.dot(w0);
+  const vDotW0 = v.dot(w0);
+  const t = (b * vDotW0 - c * dDotW0) / denom;
+  const uRaw = (a * vDotW0 - b * dDotW0) / denom;
+
+  if (t <= 0.0025) return null;
+  if (uRaw < -0.005 || uRaw > 1.005) return null;
+
+  const u = Math.max(0, Math.min(1, uRaw));
+  const pRay = origin.clone().addScaledVector(d, t);
+  const pSeg = segA.clone().addScaledVector(v, u);
+  const skew = pRay.distanceTo(pSeg);
+  if (skew > maxSkew) return null;
+
+  return { t, u, point: pSeg, skew };
+}
+
+/**
+ * Finds the nearest forward intersection to extend an open sketch line or polyline
+ * from the endpoint closest to `pickWorldPoint`.
+ */
+export function findBestExtendCandidate(
+  node: SceneNode,
+  nodeWorldMatrix: THREE.Matrix4,
+  pickWorldPoint: THREE.Vector3,
+  boundarySegments: ExtendSegment3D[],
+  boundaryNodeIdFilter?: string | null
+): ExtendCandidate | null {
+  if (node.kind !== 'sketch' || node.closed) return null;
+  const is3D = Boolean(node.sketchPoints3D && node.sketchPoints3D.length >= 2);
+  const localPts = buildSketchOutlinePoints(node);
+  if (localPts.length < 2) return null;
+
+  const worldPts = localPts.map((p) => p.clone().applyMatrix4(nodeWorldMatrix));
+  const pStart = worldPts[0];
+  const pEnd = worldPts[worldPts.length - 1];
+  const distStart = pickWorldPoint.distanceToSquared(pStart);
+  const distEnd = pickWorldPoint.distanceToSquared(pEnd);
+  const endKind: 'start' | 'end' = distStart <= distEnd ? 'start' : 'end';
+
+  const fromPoint = endKind === 'start' ? pStart : pEnd;
+  const neighborPoint = endKind === 'start' ? worldPts[1] : worldPts[worldPts.length - 2];
+  const dir = fromPoint.clone().sub(neighborPoint);
+  if (dir.lengthSq() < 1e-10) return null;
+  dir.normalize();
+
+  let best: ExtendCandidate | null = null;
+  for (const seg of boundarySegments) {
+    // Do not extend a line onto itself
+    if (seg.nodeId && seg.nodeId === node.id) continue;
+    if (boundaryNodeIdFilter && seg.nodeId !== boundaryNodeIdFilter) continue;
+
+    // Skip collinear segments that already share our endpoint
+    const hit = rayToSegmentIntersection3D(fromPoint, dir, seg.a, seg.b, is3D ? 0.045 : 0.035);
+    if (!hit) continue;
+    if (hit.t < 0.004) continue;
+
+    if (!best || hit.t < best.distance) {
+      best = {
+        nodeId: node.id,
+        endKind,
+        fromPoint: fromPoint.clone(),
+        toPoint: hit.point.clone(),
+        distance: hit.t,
+        targetNodeId: seg.nodeId,
+        is3D,
+      };
+    }
+  }
+  return best;
+}
+
+/**
+ * Extends the start or end vertex of an open sketch node to `targetWorldPoint`.
+ */
+export function applyExtendToSketchNode(
+  node: SceneNode,
+  nodeWorldMatrix: THREE.Matrix4,
+  endKind: 'start' | 'end',
+  targetWorldPoint: THREE.Vector3
+): SceneNode {
+  const inv = nodeWorldMatrix.clone().invert();
+  const localPt = targetWorldPoint.clone().applyMatrix4(inv);
+
+  if (node.sketchPoints3D && node.sketchPoints3D.length >= 2) {
+    const next3D = node.sketchPoints3D.map((p): [number, number, number] => [p[0], p[1], p[2]]);
+    const idx = endKind === 'start' ? 0 : next3D.length - 1;
+    next3D[idx] = [localPt.x, localPt.y, localPt.z];
+    return {
+      ...node,
+      sketchPoints3D: next3D,
+    };
+  }
+
+  if (node.sketchPoints && node.sketchPoints.length >= 2) {
+    const plane: SketchPlane = node.sketchPlane ?? 'XZ';
+    const next2D = node.sketchPoints.map((p): [number, number] => [p[0], p[1]]);
+    const idx = endKind === 'start' ? 0 : next2D.length - 1;
+    let pt2D: [number, number];
+    if (plane === 'XZ') pt2D = [localPt.x, -localPt.z];
+    else if (plane === 'YZ') pt2D = [-localPt.z, localPt.y];
+    else pt2D = [localPt.x, localPt.y];
+    next2D[idx] = pt2D;
+    return {
+      ...node,
+      sketchPoints: next2D,
+    };
+  }
+
+  return node;
+}
+

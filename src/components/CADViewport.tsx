@@ -33,11 +33,14 @@ import {
 } from '../utils/cadGeometry';
 import { formatLength } from '../utils/units';
 import {
+  applyExtendToSketchNode,
   buildFollowMeMesh,
   buildOffsetSketchNode,
   computeSignedOffsetDistance2D,
   CoplanarFaceLoop,
+  ExtendSegment3D,
   extractCoplanarBoundaryLoop,
+  findBestExtendCandidate,
   isValidFollowMePath,
   isValidFollowMeProfile,
   loop2DToWorld3D,
@@ -99,7 +102,22 @@ interface SnapSegment {
   a: THREE.Vector3;
   b: THREE.Vector3;
   id?: string;
+  nodeId?: string;
 }
+
+interface CrosshairOverlayState {
+  active: boolean;
+  fingerX: number;
+  fingerY: number;
+  aimX: number;
+  aimY: number;
+  snapLabel: string | null;
+  snapColor: string;
+  modeLabel: string | null;
+}
+
+const CROSSHAIR_HOLD_MS = 260;
+const CROSSHAIR_OFFSET_Y = 72;
 
 interface SnapCacheData {
   endpoints: THREE.Vector3[];
@@ -319,6 +337,20 @@ export const CADViewport = React.forwardRef<CADViewportHandle, CADViewportProps>
   const [polylineSurfaceNormal, setPolylineSurfaceNormal] = useState<[number, number, number] | null>(null);
   const [polylineIs3D, setPolylineIs3D] = useState(false);
   const [followProfileId, setFollowProfileId] = useState<string | null>(null);
+  const [moveSubMode, setMoveSubMode] = useState<'gizmo' | 'base_point'>('gizmo');
+  const [moveBasePoint, setMoveBasePoint] = useState<[number, number, number] | null>(null);
+  const [extendPickBoundary, setExtendPickBoundary] = useState(false);
+  const [extendBoundaryId, setExtendBoundaryId] = useState<string | null>(null);
+  const [crosshair, setCrosshair] = useState<CrosshairOverlayState>({
+    active: false,
+    fingerX: 0,
+    fingerY: 0,
+    aimX: 0,
+    aimY: 0,
+    snapLabel: null,
+    snapColor: '#22D3EE',
+    modeLabel: null,
+  });
 
   // Mutable refs for event handlers inside Three.js lifecycle
   const propsRef = useRef(props);
@@ -379,6 +411,52 @@ export const CADViewport = React.forwardRef<CADViewportHandle, CADViewportProps>
   const followProfileIdRef = useRef<string | null>(null);
   followProfileIdRef.current = followProfileId;
   const followHoverPathRef = useRef<string | null>(null);
+  const transformPivotRef = useRef<THREE.Object3D | null>(null);
+  const transformDragRef = useRef<{
+    active: boolean;
+    nodeId: string | null;
+    mode: 'translate' | 'rotate' | 'scale';
+    pivotStartPos: THREE.Vector3;
+    pivotStartQuat: THREE.Quaternion;
+    pivotStartScale: THREE.Vector3;
+    objStartWorldPos: THREE.Vector3;
+    objStartWorldQuat: THREE.Quaternion;
+    objStartLocalScale: THREE.Vector3;
+    parentWorldInv: THREE.Matrix4;
+  }>({
+    active: false,
+    nodeId: null,
+    mode: 'translate',
+    pivotStartPos: new THREE.Vector3(),
+    pivotStartQuat: new THREE.Quaternion(),
+    pivotStartScale: new THREE.Vector3(1, 1, 1),
+    objStartWorldPos: new THREE.Vector3(),
+    objStartWorldQuat: new THREE.Quaternion(),
+    objStartLocalScale: new THREE.Vector3(1, 1, 1),
+    parentWorldInv: new THREE.Matrix4(),
+  });
+  const moveSubModeRef = useRef<'gizmo' | 'base_point'>('gizmo');
+  moveSubModeRef.current = moveSubMode;
+  const moveBasePointRef = useRef<THREE.Vector3 | null>(null);
+  moveBasePointRef.current = moveBasePoint ? new THREE.Vector3(...moveBasePoint) : null;
+  const extendPickBoundaryRef = useRef(false);
+  extendPickBoundaryRef.current = extendPickBoundary;
+  const extendBoundaryIdRef = useRef<string | null>(null);
+  extendBoundaryIdRef.current = extendBoundaryId;
+  const syncPivotRef = useRef<() => void>(() => {});
+  const pushDraftRef = useRef<{
+    active: boolean;
+    nodeId: string;
+    normalLocal: THREE.Vector3;
+    label: string;
+    lastDelta: number;
+  }>({
+    active: false,
+    nodeId: '',
+    normalLocal: new THREE.Vector3(0, 1, 0),
+    label: '',
+    lastDelta: 0.2,
+  });
   const offsetDraftRef = useRef<{
     active: boolean;
     kind: 'sketch' | 'face';
@@ -413,6 +491,27 @@ export const CADViewport = React.forwardRef<CADViewportHandle, CADViewportProps>
       offsetDraftRef.current.faceLoop = undefined;
       offsetDraftRef.current.clearPreview();
       propsRef.current.onActiveDimensionChange?.(null);
+    }
+    if (toolMode !== 'push_pull' && pushDraftRef.current.active) {
+      pushDraftRef.current.active = false;
+      propsRef.current.onActiveDimensionChange?.(null);
+    }
+    if (toolMode !== 'move' && (moveSubModeRef.current !== 'gizmo' || moveBasePointRef.current)) {
+      setMoveSubMode('gizmo');
+      setMoveBasePoint(null);
+      offsetDraftRef.current.clearPreview();
+    }
+    if (toolMode !== 'extend' && (extendPickBoundaryRef.current || extendBoundaryIdRef.current)) {
+      setExtendPickBoundary(false);
+      setExtendBoundaryId(null);
+      offsetDraftRef.current.clearPreview();
+    }
+    if (toolMode === 'extend') {
+      offsetDraftRef.current.clearPreview();
+      propsRef.current.onToolHintChange({
+        cursorPos: null,
+        liveDelta: '延伸：点选或长按十字光标瞄准待延伸的线段端头',
+      });
     }
     if (toolMode === 'follow_me') {
       const selNode = propsRef.current.nodes.find((n) => n.id === propsRef.current.selection.nodeId);
@@ -721,10 +820,40 @@ export const CADViewport = React.forwardRef<CADViewportHandle, CADViewportProps>
           });
           draft.lastDistance = dist;
           draft.clearPreview();
+          propsRef.current.onActiveDimensionChange?.(null);
           propsRef.current.onToast?.(`已生成表面偏移轮廓 (${dist >= 0 ? '外扩' : '内缩'} ${formatLength(Math.abs(dist), propsRef.current.unit)})`);
           requestRenderRef.current();
           return true;
         }
+      }
+
+      // 4. Active Push-Pull tool exact signed distance entry
+      if (curTool === 'push_pull' && pushDraftRef.current.active) {
+        const dist = patch.lengthMeters;
+        if (typeof dist !== 'number' || !Number.isFinite(dist) || Math.abs(dist) < 0.001) {
+          propsRef.current.onToast?.('请输入非零推拉距离');
+          return false;
+        }
+        const pd = pushDraftRef.current;
+        const targetNode = propsRef.current.nodes.find((n) => n.id === pd.nodeId);
+        if (!targetNode || targetNode.locked) {
+          propsRef.current.onToast?.('目标对象不可编辑');
+          return false;
+        }
+        const updated = applyPushPullToNode(targetNode, pd.normalLocal, dist);
+        propsRef.current.onUpdateNode(targetNode.id, () => updated, true);
+        pd.lastDelta = dist;
+        pd.active = false;
+        propsRef.current.onActiveDimensionChange?.(null);
+        propsRef.current.onToolHintChange({
+          cursorPos: updated.position,
+          liveDelta: `已执行推拉 ${dist >= 0 ? '+' : ''}${formatLength(dist, propsRef.current.unit)}`,
+        });
+        propsRef.current.onToast?.(
+          `已完成推拉 (${dist >= 0 ? '拉出 +' : '压入 '}${formatLength(Math.abs(dist), propsRef.current.unit)})`
+        );
+        requestRenderRef.current();
+        return true;
       }
 
       return false;
@@ -880,12 +1009,39 @@ export const CADViewport = React.forwardRef<CADViewportHandle, CADViewportProps>
     };
     orbitRef.current = orbit;
 
-    // TransformControls
+    // TransformControls + centered proxy pivot so 3D gizmo always sits on the selected object
+    const transformPivot = new THREE.Object3D();
+    transformPivot.name = 'TransformPivotProxy';
+    scene.add(transformPivot);
+    transformPivotRef.current = transformPivot;
+
     const transform = new TransformControls(perspCam, renderer.domElement);
     transform.setSize(1.1);
     const transformHelper = transform.getHelper();
     scene.add(transformHelper);
     transformRef.current = transform;
+
+    const syncPivotToSelection = () => {
+      const selId = propsRef.current.selection.nodeId;
+      const selObj = selId ? nodeObjectsRef.current.get(selId) : undefined;
+      if (!selObj) return;
+      selObj.updateMatrixWorld(true);
+      const box = new THREE.Box3().setFromObject(selObj);
+      if (!box.isEmpty()) {
+        box.getCenter(transformPivot.position);
+      } else {
+        selObj.getWorldPosition(transformPivot.position);
+      }
+      const mode = transform.getMode();
+      if (mode === 'translate') {
+        transformPivot.quaternion.identity();
+      } else {
+        selObj.getWorldQuaternion(transformPivot.quaternion);
+      }
+      transformPivot.scale.set(1, 1, 1);
+      transformPivot.updateMatrixWorld(true);
+    };
+    syncPivotRef.current = syncPivotToSelection;
 
     // Root groups
     const cadRoot = new THREE.Group();
@@ -1211,15 +1367,35 @@ export const CADViewport = React.forwardRef<CADViewportHandle, CADViewportProps>
     });
     orbit.addEventListener('change', requestRender);
 
-    // TransformControls event wiring
+    // TransformControls event wiring (pivot-centered delta application)
     transform.addEventListener('dragging-changed', (ev) => {
-      orbit.enabled = !ev.value;
-      if (!ev.value) {
+      const isDragging = Boolean(ev.value);
+      orbit.enabled = !isDragging;
+      const td = transformDragRef.current;
+
+      if (isDragging) {
+        const selId = propsRef.current.selection.nodeId;
+        const selObj = selId ? nodeObjectsRef.current.get(selId) : undefined;
+        if (selId && selObj) {
+          selObj.updateMatrixWorld(true);
+          const parentMat = selObj.parent ? selObj.parent.matrixWorld : new THREE.Matrix4();
+          td.active = true;
+          td.nodeId = selId;
+          td.mode = transform.getMode();
+          td.pivotStartPos.copy(transformPivot.position);
+          td.pivotStartQuat.copy(transformPivot.quaternion);
+          td.pivotStartScale.copy(transformPivot.scale);
+          selObj.getWorldPosition(td.objStartWorldPos);
+          selObj.getWorldQuaternion(td.objStartWorldQuat);
+          td.objStartLocalScale.copy(selObj.scale);
+          td.parentWorldInv.copy(parentMat).invert();
+        }
+      } else {
         clearPreview();
-        if (transform.object) {
-          const nodeId = transform.object.userData.nodeId as string | undefined;
-          if (nodeId) {
-            const obj = transform.object;
+        if (td.active && td.nodeId) {
+          const obj = nodeObjectsRef.current.get(td.nodeId);
+          const nodeId = td.nodeId;
+          if (obj) {
             propsRef.current.onUpdateNode(
               nodeId,
               (n) => ({
@@ -1232,24 +1408,85 @@ export const CADViewport = React.forwardRef<CADViewportHandle, CADViewportProps>
             );
           }
         }
+        td.active = false;
+        td.nodeId = null;
+        syncPivotToSelection();
         propsRef.current.onToolHintChange({ cursorPos: null, liveDelta: null });
       }
       requestRender();
     });
 
     transform.addEventListener('objectChange', () => {
-      const obj = transform.object;
-      if (obj) {
-        let alignNote: string | null = null;
-        if (transform.getMode() === 'translate' && obj.userData.nodeId) {
-          const aligned = applyCenterAlignment(obj, obj.userData.nodeId as string);
+      const td = transformDragRef.current;
+      if (!td.active || !td.nodeId) {
+        requestRender();
+        return;
+      }
+      const obj = nodeObjectsRef.current.get(td.nodeId);
+      if (!obj) return;
+
+      let alignNote: string | null = null;
+
+      if (td.mode === 'translate') {
+        const deltaWorld = _vec3A.copy(transformPivot.position).sub(td.pivotStartPos);
+        const nextWorldPos = _vec3B.copy(td.objStartWorldPos).add(deltaWorld);
+        const localPos = nextWorldPos.clone().applyMatrix4(td.parentWorldInv);
+        obj.position.copy(localPos);
+
+        // Only run center-alignment snapping when user explicitly enabled Snap
+        if (propsRef.current.snapEnabled) {
+          const aligned = applyCenterAlignment(obj, td.nodeId);
           if (aligned.length > 0) {
             alignNote = `中心对齐 ${aligned.join('·')}`;
           }
+        } else {
+          clearPreview();
         }
+        const actualWorld = obj.getWorldPosition(_vec3C);
+        const moveDist = actualWorld.distanceTo(td.objStartWorldPos);
         propsRef.current.onToolHintChange({
-          cursorPos: [obj.position.x, obj.position.y, obj.position.z],
-          liveDelta: alignNote,
+          cursorPos: [actualWorld.x, actualWorld.y, actualWorld.z],
+          liveDelta: alignNote
+            ? `${alignNote} · Δ ${formatLength(moveDist, propsRef.current.unit)}`
+            : `Δ ${formatLength(moveDist, propsRef.current.unit)}`,
+        });
+      } else if (td.mode === 'rotate') {
+        const qInvStart = td.pivotStartQuat.clone().invert();
+        const deltaQuat = transformPivot.quaternion.clone().multiply(qInvStart);
+        const relWorld = td.objStartWorldPos.clone().sub(td.pivotStartPos).applyQuaternion(deltaQuat);
+        const nextWorldPos = td.pivotStartPos.clone().add(relWorld);
+        obj.position.copy(nextWorldPos.applyMatrix4(td.parentWorldInv));
+
+        const nextWorldQuat = deltaQuat.clone().multiply(td.objStartWorldQuat);
+        if (obj.parent) {
+          const parentQuat = new THREE.Quaternion();
+          obj.parent.getWorldQuaternion(parentQuat);
+          obj.quaternion.copy(parentQuat.invert().multiply(nextWorldQuat));
+        } else {
+          obj.quaternion.copy(nextWorldQuat);
+        }
+        const angDeg = Math.round(((2 * Math.acos(Math.min(1, Math.abs(deltaQuat.w)))) * 180) / Math.PI);
+        propsRef.current.onToolHintChange({
+          cursorPos: [transformPivot.position.x, transformPivot.position.y, transformPivot.position.z],
+          liveDelta: `旋转 ${angDeg}°`,
+        });
+      } else if (td.mode === 'scale') {
+        const sx = Math.max(0.05, transformPivot.scale.x / Math.max(0.001, td.pivotStartScale.x));
+        const sy = Math.max(0.05, transformPivot.scale.y / Math.max(0.001, td.pivotStartScale.y));
+        const sz = Math.max(0.05, transformPivot.scale.z / Math.max(0.001, td.pivotStartScale.z));
+        obj.scale.set(
+          td.objStartLocalScale.x * sx,
+          td.objStartLocalScale.y * sy,
+          td.objStartLocalScale.z * sz
+        );
+        const relWorld = td.objStartWorldPos.clone().sub(td.pivotStartPos);
+        const localScaleVec = new THREE.Vector3(sx, sy, sz);
+        relWorld.multiply(localScaleVec);
+        const nextWorldPos = td.pivotStartPos.clone().add(relWorld);
+        obj.position.copy(nextWorldPos.applyMatrix4(td.parentWorldInv));
+        propsRef.current.onToolHintChange({
+          cursorPos: [transformPivot.position.x, transformPivot.position.y, transformPivot.position.z],
+          liveDelta: `缩放 ${sx.toFixed(2)} × ${sy.toFixed(2)} × ${sz.toFixed(2)}`,
         });
       }
       requestRender();
@@ -1452,42 +1689,7 @@ export const CADViewport = React.forwardRef<CADViewportHandle, CADViewportProps>
       return hit.face.normal.clone().applyMatrix3(normalMat).normalize();
     };
 
-    // Align drawing endpoint orthogonally with start point or existing endpoints (auto-alignment guide)
-    const applyEndpointAxisAlignment = (
-      p: THREE.Vector3,
-      startPt: THREE.Vector3 | null,
-      alreadyPointSnapped: boolean
-    ): { point: THREE.Vector3; guideSegs: Array<{ a: THREE.Vector3; b: THREE.Vector3; color: string }> } => {
-      if (!propsRef.current.snapEnabled || alreadyPointSnapped) {
-        return { point: p, guideSegs: [] };
-      }
-      const res = p.clone();
-      const guideSegs: Array<{ a: THREE.Vector3; b: THREE.Vector3; color: string }> = [];
-      const thresh = 0.045;
-
-      const refPoints = startPt
-        ? [startPt, ...snapCacheRef.current.endpoints]
-        : snapCacheRef.current.endpoints;
-
-      for (const axis of ['x', 'y', 'z'] as const) {
-        let bestRef: THREE.Vector3 | null = null;
-        let bestD = thresh;
-        for (const rp of refPoints) {
-          if (axis === 'y' && Math.abs(rp.y - res.y) < 1e-4) continue;
-          const d = Math.abs(res[axis] - rp[axis]);
-          if (d < bestD) {
-            bestD = d;
-            bestRef = rp;
-          }
-        }
-        if (bestRef) {
-          res[axis] = bestRef[axis];
-          const color = axis === 'x' ? '#EF4444' : axis === 'y' ? '#10B981' : '#3B82F6';
-          guideSegs.push({ a: bestRef.clone(), b: res.clone(), color });
-        }
-      }
-      return { point: res, guideSegs };
-    };
+    // Old dashed axis drawing helper removed — replaced by AutoCAD long-press crosshair cursor.
 
     const updateSnapIndicator = (snap: SnapResult | null, normalHint?: THREE.Vector3) => {
       const marker = snapMarkerRef.current;
@@ -1807,7 +2009,1120 @@ export const CADViewport = React.forwardRef<CADViewportHandle, CADViewportProps>
 
     const canvasEl = renderer.domElement;
 
+    // AutoCAD long-press crosshair cursor state (offset above finger so touch never obscures aim point)
+    const crosshairCtrl = {
+      timer: 0,
+      pending: false,
+      active: false,
+      pointerId: null as number | null,
+      activePointers: new Set<number>(),
+      startX: 0,
+      startY: 0,
+      fingerX: 0,
+      fingerY: 0,
+      aimX: 0,
+      aimY: 0,
+      wasOrbitEnabled: true,
+    };
+
+    const computeAimCoords = (clientX: number, clientY: number) => {
+      const rect = canvasEl.getBoundingClientRect();
+      const localX = Math.max(12, Math.min(rect.width - 12, clientX - rect.left));
+      const localY = Math.max(12, Math.min(rect.height - 12, clientY - rect.top));
+      const aimLocalY = Math.max(36, localY - CROSSHAIR_OFFSET_Y);
+      return {
+        fingerX: localX,
+        fingerY: localY,
+        aimX: rect.left + localX,
+        aimY: rect.top + aimLocalY,
+        aimLocalX: localX,
+        aimLocalY,
+      };
+    };
+
+    const cancelCrosshairTimer = () => {
+      if (crosshairCtrl.timer) {
+        window.clearTimeout(crosshairCtrl.timer);
+        crosshairCtrl.timer = 0;
+      }
+      crosshairCtrl.pending = false;
+    };
+
+    const hideCrosshair = () => {
+      cancelCrosshairTimer();
+      if (crosshairCtrl.active) {
+        crosshairCtrl.active = false;
+        crosshairCtrl.pointerId = null;
+        if (dragState.mode === 'none') {
+          orbit.enabled = true;
+        }
+        setCrosshair((prev) => (prev.active ? { ...prev, active: false } : prev));
+      }
+    };
+
+    // Pending two-click draw anchor (set by long-press crosshair release in draw_line/rect/circle/polygon)
+    let pendingDrawAnchor: {
+      tMode: ToolMode;
+      p1_2d: [number, number];
+      p1_3d: THREE.Vector3;
+      plane: SketchPlane;
+      planeOffset: number;
+      onSurface: boolean;
+      surfaceNormal: THREE.Vector3;
+    } | null = null;
+
+    const commitDrawShape = (
+      tMode: ToolMode,
+      p1: [number, number],
+      p2: [number, number],
+      p1_3d: THREE.Vector3,
+      p2_3d: THREE.Vector3,
+      dPlane: SketchPlane,
+      dOffset: number,
+      onSurface: boolean,
+      surfNorm: THREE.Vector3
+    ) => {
+      const dist3D = p1_3d.distanceTo(p2_3d);
+      const dist2D = Math.hypot(p2[0] - p1[0], p2[1] - p1[1]);
+      if ((tMode === 'draw_line' ? dist3D : dist2D) <= 0.01) return false;
+
+      const nodePos: [number, number, number] =
+        dPlane === 'XZ'
+          ? [0, dOffset, 0]
+          : dPlane === 'YZ'
+            ? [dOffset, 0, 0]
+            : [0, 0, dOffset];
+
+      if (tMode === 'draw_line') {
+        if (onSurface) {
+          propsRef.current.onAddNode({
+            id: uid('sk'),
+            name: '3D 表面线段',
+            kind: 'sketch',
+            sketchType: 'line',
+            sketchPlane: dPlane,
+            parentId: null,
+            layerId: propsRef.current.activeLayerId,
+            visible: true,
+            locked: false,
+            position: [0, 0, 0],
+            rotation: [0, 0, 0],
+            scale: [1, 1, 1],
+            color: '#22D3EE',
+            roughness: 0.5,
+            metalness: 0.1,
+            sketchPoints3D: [
+              [p1_3d.x, p1_3d.y, p1_3d.z],
+              [p2_3d.x, p2_3d.y, p2_3d.z],
+            ],
+            surfaceNormal: [surfNorm.x, surfNorm.y, surfNorm.z],
+            closed: false,
+          });
+        } else {
+          propsRef.current.onAddNode({
+            id: uid('sk'),
+            name: '2D 线段',
+            kind: 'sketch',
+            sketchType: 'line',
+            sketchPlane: dPlane,
+            parentId: null,
+            layerId: propsRef.current.activeLayerId,
+            visible: true,
+            locked: false,
+            position: [0, 0, 0],
+            rotation: [0, 0, 0],
+            scale: [1, 1, 1],
+            color: '#22D3EE',
+            roughness: 0.5,
+            metalness: 0.1,
+            sketchPoints: [p1, p2],
+            closed: false,
+          });
+        }
+      } else if (tMode === 'draw_rect') {
+        propsRef.current.onAddNode({
+          id: uid('sk'),
+          name: onSurface ? '表面矩形草图' : '2D 矩形',
+          kind: 'sketch',
+          sketchType: 'rect',
+          sketchPlane: dPlane,
+          parentId: null,
+          layerId: propsRef.current.activeLayerId,
+          visible: true,
+          locked: false,
+          position: nodePos,
+          rotation: [0, 0, 0],
+          scale: [1, 1, 1],
+          color: '#22D3EE',
+          roughness: 0.5,
+          metalness: 0.1,
+          sketchPoints: [p1, [p2[0], p1[1]], p2, [p1[0], p2[1]]],
+          sketchAngleDeg: 0,
+          closed: true,
+        });
+      } else if (tMode === 'draw_circle' || tMode === 'draw_polygon') {
+        const segs = tMode === 'draw_circle' ? 32 : Math.max(3, propsRef.current.polygonSides);
+        const pts: [number, number][] = [];
+        for (let i = 0; i < segs; i++) {
+          const ang = (i / segs) * Math.PI * 2;
+          pts.push([p1[0] + Math.cos(ang) * dist2D, p1[1] + Math.sin(ang) * dist2D]);
+        }
+        propsRef.current.onAddNode({
+          id: uid('sk'),
+          name: tMode === 'draw_circle' ? (onSurface ? '表面圆面' : '2D 圆面') : `2D ${segs}边形`,
+          kind: 'sketch',
+          sketchType: tMode === 'draw_circle' ? 'circle' : 'polygon',
+          sketchPlane: dPlane,
+          parentId: null,
+          layerId: propsRef.current.activeLayerId,
+          visible: true,
+          locked: false,
+          position: nodePos,
+          rotation: [0, 0, 0],
+          scale: [1, 1, 1],
+          color: '#22D3EE',
+          roughness: 0.5,
+          metalness: 0.1,
+          sketchPoints: pts,
+          sketchAngleDeg: 0,
+          closed: true,
+        });
+      }
+      return true;
+    };
+
+    const performSelectionAt = (clientX: number, clientY: number): string | null => {
+      const hits = getSceneRaycast(clientX, clientY);
+      if (hits.length === 0) {
+        propsRef.current.onSelect({ nodeId: null, subType: propsRef.current.selectionMode });
+        return null;
+      }
+
+      const hit = hits[0];
+      const nodeId = hit.object.userData.nodeId as string;
+      const subMode = propsRef.current.selectionMode;
+      const mesh = hit.object as THREE.Mesh;
+
+      if (subMode === 'face' && mesh.isMesh && typeof hit.faceIndex === 'number') {
+        const faceData = collectCoplanarFaceTriangles(mesh.geometry, hit.faceIndex);
+        propsRef.current.onSelect({
+          nodeId,
+          subType: 'face',
+          faceTriangleIndices: faceData.triangleIndices,
+          faceNormalLocal: [faceData.normal.x, faceData.normal.y, faceData.normal.z],
+          subInfo: {
+            label: `多边形面 (${faceData.triangleIndices.length} 三角面)`,
+            area: faceData.area,
+            normal: [faceData.normal.x, faceData.normal.y, faceData.normal.z],
+            triangleCount: faceData.triangleIndices.length,
+          },
+        });
+      } else if (subMode === 'edge' && mesh.isMesh) {
+        const localHit = mesh.worldToLocal(hit.point.clone());
+        const edgeData = findNearestHardEdge(mesh.geometry, localHit, mesh.matrixWorld);
+        if (edgeData) {
+          propsRef.current.onSelect({
+            nodeId,
+            subType: 'edge',
+            edgeVerticesLocal: [
+              [edgeData.p1Local.x, edgeData.p1Local.y, edgeData.p1Local.z],
+              [edgeData.p2Local.x, edgeData.p2Local.y, edgeData.p2Local.z],
+            ],
+            subInfo: {
+              label: '几何硬边 (Edge)',
+              length: edgeData.lengthWorld,
+            },
+          });
+        } else {
+          propsRef.current.onSelect({ nodeId, subType: 'object' });
+        }
+      } else if (subMode === 'triangle' && mesh.isMesh && typeof hit.faceIndex === 'number') {
+        const tri = extractTriangleDetail(mesh.geometry, hit.faceIndex, mesh.matrixWorld);
+        if (tri) {
+          propsRef.current.onSelect({
+            nodeId,
+            subType: 'triangle',
+            triangleIndex: hit.faceIndex,
+            subInfo: {
+              label: `三角面 #${hit.faceIndex}`,
+              area: tri.area,
+              normal: [tri.normal.x, tri.normal.y, tri.normal.z],
+              vertices: [
+                [tri.worldVertices[0].x, tri.worldVertices[0].y, tri.worldVertices[0].z],
+                [tri.worldVertices[1].x, tri.worldVertices[1].y, tri.worldVertices[1].z],
+                [tri.worldVertices[2].x, tri.worldVertices[2].y, tri.worldVertices[2].z],
+              ],
+            },
+          });
+        }
+      } else {
+        propsRef.current.onSelect({ nodeId, subType: 'object' });
+      }
+      return nodeId;
+    };
+
+    const getExtendBoundarySegments = (): ExtendSegment3D[] => {
+      const segs: ExtendSegment3D[] = [];
+      for (const e of snapCacheRef.current.edges) {
+        segs.push({ a: e.a, b: e.b, nodeId: e.nodeId });
+      }
+      for (const g of snapCacheRef.current.guides) {
+        segs.push({ a: g.a, b: g.b });
+      }
+      return segs;
+    };
+
+    const renderExtendPreviewAt = (clientX: number, clientY: number): {
+      candidate: ReturnType<typeof findBestExtendCandidate>;
+      snapLabel: string | null;
+      snapColor: string;
+    } => {
+      const hits = getSceneRaycast(clientX, clientY);
+      clearPreview();
+      if (hits.length === 0) {
+        propsRef.current.onToolHintChange({
+          cursorPos: null,
+          liveDelta: extendPickBoundaryRef.current && !extendBoundaryIdRef.current
+            ? '指定边界线：请先点选一条参考边/草图'
+            : '延伸：瞄准待延伸的开放线段端头',
+        });
+        requestRender();
+        return { candidate: null, snapLabel: null, snapColor: '#22D3EE' };
+      }
+      const hit = hits[0];
+      const nodeId = hit.object.userData.nodeId as string;
+      const node = propsRef.current.nodes.find((n) => n.id === nodeId);
+      if (!node) return { candidate: null, snapLabel: null, snapColor: '#22D3EE' };
+
+      if (extendPickBoundaryRef.current && !extendBoundaryIdRef.current) {
+        propsRef.current.onToolHintChange({
+          cursorPos: [hit.point.x, hit.point.y, hit.point.z],
+          liveDelta: `点击将「${node.name}」设为延伸边界`,
+        });
+        return { candidate: null, snapLabel: '边界', snapColor: '#F59E0B' };
+      }
+
+      if (node.kind !== 'sketch' || node.closed) {
+        propsRef.current.onToolHintChange({
+          cursorPos: null,
+          liveDelta: '请选择开放的直线或多段线草图进行延伸',
+        });
+        return { candidate: null, snapLabel: null, snapColor: '#22D3EE' };
+      }
+      const obj = nodeObjectsRef.current.get(node.id);
+      if (!obj) return { candidate: null, snapLabel: null, snapColor: '#22D3EE' };
+      obj.updateMatrixWorld(true);
+
+      const cand = findBestExtendCandidate(
+        node,
+        obj.matrixWorld,
+        hit.point,
+        getExtendBoundarySegments(),
+        extendBoundaryIdRef.current
+      );
+      if (!cand) {
+        propsRef.current.onToolHintChange({
+          cursorPos: [hit.point.x, hit.point.y, hit.point.z],
+          liveDelta: '该端头延伸方向未检测到相交边界',
+        });
+        return { candidate: null, snapLabel: '无交点', snapColor: '#EF4444' };
+      }
+
+      const extLine = new THREE.Line(
+        new THREE.BufferGeometry().setFromPoints([cand.fromPoint, cand.toPoint]),
+        new THREE.LineDashedMaterial({
+          color: '#22D3EE',
+          dashSize: 0.07,
+          gapSize: 0.04,
+          depthTest: false,
+        })
+      );
+      extLine.computeLineDistances();
+      extLine.renderOrder = 42;
+      previewGroup.add(extLine);
+
+      const targetDot = new THREE.Mesh(
+        new THREE.SphereGeometry(0.032, 12, 12),
+        new THREE.MeshBasicMaterial({ color: '#F59E0B', depthTest: false })
+      );
+      targetDot.position.copy(cand.toPoint);
+      targetDot.renderOrder = 45;
+      previewGroup.add(targetDot);
+
+      propsRef.current.onToolHintChange({
+        cursorPos: [cand.toPoint.x, cand.toPoint.y, cand.toPoint.z],
+        liveDelta: `延伸 +${formatLength(cand.distance, propsRef.current.unit)}`,
+      });
+      requestRender();
+      return { candidate: cand, snapLabel: '延伸交点', snapColor: '#F59E0B' };
+    };
+
+    const performExtendAt = (clientX: number, clientY: number) => {
+      const hits = getSceneRaycast(clientX, clientY);
+      if (hits.length === 0) return;
+      const hit = hits[0];
+      const nodeId = hit.object.userData.nodeId as string;
+      const node = propsRef.current.nodes.find((n) => n.id === nodeId);
+      if (!node || node.locked) return;
+
+      if (extendPickBoundaryRef.current && !extendBoundaryIdRef.current) {
+        setExtendBoundaryId(node.id);
+        propsRef.current.onSelect({ nodeId: node.id, subType: 'object' });
+        propsRef.current.onToast?.(`已锁定边界「${node.name}」，请点选待延伸的线段端头`);
+        return;
+      }
+
+      if (node.kind !== 'sketch' || node.closed) {
+        propsRef.current.onToast?.('请选择开放的直线或多段线草图进行延伸');
+        return;
+      }
+      const obj = nodeObjectsRef.current.get(node.id);
+      if (!obj) return;
+      obj.updateMatrixWorld(true);
+
+      const cand = findBestExtendCandidate(
+        node,
+        obj.matrixWorld,
+        hit.point,
+        getExtendBoundarySegments(),
+        extendBoundaryIdRef.current
+      );
+      clearPreview();
+      if (!cand) {
+        propsRef.current.onToast?.('延伸方向上未找到相交的边界线');
+        requestRender();
+        return;
+      }
+      const updated = applyExtendToSketchNode(node, obj.matrixWorld, cand.endKind, cand.toPoint);
+      propsRef.current.onUpdateNode(node.id, () => updated, true);
+      propsRef.current.onSelect({ nodeId: node.id, subType: 'object' });
+      propsRef.current.onToast?.(`已延伸 +${formatLength(cand.distance, propsRef.current.unit)}`);
+      propsRef.current.onToolHintChange({
+        cursorPos: [cand.toPoint.x, cand.toPoint.y, cand.toPoint.z],
+        liveDelta: `已延伸 +${formatLength(cand.distance, propsRef.current.unit)}`,
+      });
+      requestRender();
+    };
+
+    const resolveEndpointMovePoint = (clientX: number, clientY: number): SnapResult | null => {
+      const sPlane = propsRef.current.sketchPlane;
+      const fallbackHit = getWorkPlaneHit(clientX, clientY, sPlane, 0);
+      const solidHits = getSceneRaycast(clientX, clientY, { solidsOnly: false });
+      const rawPt = solidHits.length > 0 ? solidHits[0].point.clone() : fallbackHit;
+      return getPrecisionSnap(clientX, clientY, rawPt, {
+        allowGrid: propsRef.current.snapEnabled,
+        allowEdges: true,
+        allowGuides: true,
+        hitFromSolidMesh: solidHits.length > 0,
+      });
+    };
+
+    const renderBasePointMovePreview = (clientX: number, clientY: number): SnapResult | null => {
+      const snap = resolveEndpointMovePoint(clientX, clientY);
+      updateSnapIndicator(snap);
+      const base = moveBasePointRef.current;
+      clearPreview();
+      if (base) {
+        const dot = new THREE.Mesh(
+          new THREE.SphereGeometry(0.032, 12, 12),
+          new THREE.MeshBasicMaterial({ color: '#F59E0B', depthTest: false })
+        );
+        dot.position.copy(base);
+        dot.renderOrder = 45;
+        previewGroup.add(dot);
+      }
+      if (base && snap) {
+        const line = new THREE.Line(
+          new THREE.BufferGeometry().setFromPoints([base, snap.point]),
+          new THREE.LineDashedMaterial({ color: '#22D3EE', dashSize: 0.08, gapSize: 0.04, depthTest: false })
+        );
+        line.computeLineDistances();
+        line.renderOrder = 44;
+        previewGroup.add(line);
+        const dist = base.distanceTo(snap.point);
+        propsRef.current.onToolHintChange({
+          cursorPos: [snap.point.x, snap.point.y, snap.point.z],
+          liveDelta: `[${snap.label}] 对齐位移 Δ ${formatLength(dist, propsRef.current.unit)}`,
+        });
+      } else if (snap) {
+        propsRef.current.onToolHintChange({
+          cursorPos: [snap.point.x, snap.point.y, snap.point.z],
+          liveDelta: `[${snap.label}] 点击设为移动基点`,
+        });
+      }
+      requestRender();
+      return snap;
+    };
+
+    const performBasePointMovePick = (clientX: number, clientY: number) => {
+      const selId = propsRef.current.selection.nodeId;
+      if (!selId) {
+        propsRef.current.onToast?.('请先选择需要移动的物体');
+        return;
+      }
+      const snap = resolveEndpointMovePoint(clientX, clientY);
+      if (!snap) return;
+
+      if (!moveBasePointRef.current) {
+        setMoveBasePoint([snap.point.x, snap.point.y, snap.point.z]);
+        propsRef.current.onToast?.(`已定基点 (${snap.label})，请点选目标端点对齐`);
+        renderBasePointMovePreview(clientX, clientY);
+        return;
+      }
+
+      const obj = nodeObjectsRef.current.get(selId);
+      const node = propsRef.current.nodes.find((n) => n.id === selId);
+      if (!obj || !node || node.locked) return;
+
+      const deltaWorld = snap.point.clone().sub(moveBasePointRef.current);
+      obj.updateMatrixWorld(true);
+      const curWorld = obj.getWorldPosition(new THREE.Vector3());
+      const nextWorld = curWorld.add(deltaWorld);
+      const parentInv = obj.parent ? obj.parent.matrixWorld.clone().invert() : new THREE.Matrix4();
+      const nextLocal = nextWorld.applyMatrix4(parentInv);
+
+      clearPreview();
+      propsRef.current.onUpdateNode(
+        selId,
+        (n) => ({
+          ...n,
+          position: [nextLocal.x, nextLocal.y, nextLocal.z],
+        }),
+        true
+      );
+      const dist = deltaWorld.length();
+      setMoveBasePoint(null);
+      propsRef.current.onToast?.(
+        `已端点对齐移动 Δ ${formatLength(dist, propsRef.current.unit)} (${snap.label})`
+      );
+      propsRef.current.onToolHintChange({
+        cursorPos: [snap.point.x, snap.point.y, snap.point.z],
+        liveDelta: `已对齐 Δ ${formatLength(dist, propsRef.current.unit)}`,
+      });
+      requestRender();
+    };
+
+    const activatePushPullTarget = (clientX: number, clientY: number, startDrag: boolean): boolean => {
+      const hits = getSceneRaycast(clientX, clientY);
+      if (hits.length === 0) return false;
+      const hit = hits[0];
+      const nodeId = hit.object.userData.nodeId as string;
+      const node = propsRef.current.nodes.find((n) => n.id === nodeId);
+      if (!node || node.locked) return false;
+
+      let localNorm = new THREE.Vector3(0, 1, 0);
+      if (hit.face) {
+        localNorm.copy(hit.face.normal).normalize();
+      }
+      pushDraftRef.current = {
+        active: true,
+        nodeId: node.id,
+        normalLocal: localNorm.clone(),
+        label: node.name,
+        lastDelta: node.kind === 'extrude' ? Math.max(0.05, node.extrudeDepth ?? 0.2) : pushDraftRef.current.lastDelta,
+      };
+      if (startDrag) {
+        dragState.mode = 'push_pull';
+        dragState.pushNode = node;
+        dragState.pushNormalLocal = localNorm;
+        orbit.enabled = false;
+      }
+      propsRef.current.onSelect({ nodeId: node.id, subType: 'face' });
+      propsRef.current.onActiveDimensionChange?.({
+        targetType: 'push_pull',
+        nodeId: node.id,
+        summary: `推拉 ${node.name} · 可输入数值执行`,
+        lengthMeters: pushDraftRef.current.lastDelta || 0.2,
+      });
+      propsRef.current.onToolHintChange({
+        cursorPos: [hit.point.x, hit.point.y, hit.point.z],
+        liveDelta: `已选「${node.name}」· 拖拽或输入数值推拉`,
+      });
+      return true;
+    };
+
+    const activateOffsetTarget = (clientX: number, clientY: number, startDrag: boolean): boolean => {
+      const hits = getSceneRaycast(clientX, clientY);
+      if (hits.length === 0) {
+        clearPreview();
+        offsetDraftRef.current.active = false;
+        propsRef.current.onActiveDimensionChange?.(null);
+        return false;
+      }
+      const hit = hits[0];
+      const nodeId = hit.object.userData.nodeId as string;
+      const node = propsRef.current.nodes.find((n) => n.id === nodeId);
+      if (!node) return false;
+
+      if (node.kind === 'sketch') {
+        const worldPts = buildSketchOutlinePoints(node).map((p) => {
+          const obj = nodeObjectsRef.current.get(node.id);
+          return obj ? p.clone().applyMatrix4(obj.matrixWorld) : p.clone();
+        });
+        const closed = Boolean(node.closed);
+        const ptsUnique = closed && worldPts.length > 2 ? worldPts.slice(0, -1) : worldPts;
+        if (ptsUnique.length < (closed ? 3 : 2)) return false;
+
+        let nVec = new THREE.Vector3(0, 1, 0);
+        if (node.sketchPoints3D && node.sketchPoints3D.length >= 2 && node.surfaceNormal) {
+          nVec.set(...node.surfaceNormal).normalize();
+        } else {
+          const plane = node.sketchPlane ?? 'XZ';
+          nVec = getPlaneNormal(plane);
+          const obj = nodeObjectsRef.current.get(node.id);
+          if (obj) {
+            const qRot = new THREE.Quaternion();
+            obj.getWorldQuaternion(qRot);
+            nVec.applyQuaternion(qRot).normalize();
+          }
+        }
+        const origin = new THREE.Vector3();
+        for (const p of ptsUnique) origin.add(p);
+        origin.divideScalar(ptsUnique.length);
+        const { u, v, n } = getSurfaceTangentBasis([nVec.x, nVec.y, nVec.z]);
+        const pts2D: [number, number][] = ptsUnique.map((p) => {
+          const rel = p.clone().sub(origin);
+          return [rel.dot(u), rel.dot(v)];
+        });
+
+        if (startDrag) {
+          dragState.mode = 'offset_drag';
+          dragState.offsetKind = 'sketch';
+          dragState.offsetNode = node;
+          dragState.offsetOrigin = origin;
+          dragState.offsetU = u;
+          dragState.offsetV = v;
+          dragState.offsetNormal = n;
+          dragState.offsetPts2D = pts2D;
+          dragState.offsetClosed = closed;
+          dragState.offsetIsCircle = node.sketchType === 'circle';
+          dragState.offsetDistance = offsetDraftRef.current.lastDistance;
+          dragState.offsetValid = true;
+          orbit.enabled = false;
+        }
+
+        offsetDraftRef.current.active = true;
+        offsetDraftRef.current.kind = 'sketch';
+        offsetDraftRef.current.node = node;
+        offsetDraftRef.current.faceLoop = undefined;
+        offsetDraftRef.current.sourceLabel = node.name;
+
+        propsRef.current.onSelect({ nodeId: node.id, subType: 'object' });
+        propsRef.current.onActiveDimensionChange?.({
+          targetType: 'offset',
+          nodeId: node.id,
+          summary: `偏移 ${node.name} · 可输入数值执行`,
+          lengthMeters: offsetDraftRef.current.lastDistance,
+        });
+        renderOffsetPreview(
+          pts2D,
+          closed,
+          origin,
+          u,
+          v,
+          n,
+          offsetDraftRef.current.lastDistance || 0.05,
+          node.sketchType === 'circle'
+        );
+        return true;
+      }
+
+      const mesh = hit.object as THREE.Mesh;
+      if (mesh.isMesh && typeof hit.faceIndex === 'number') {
+        const faceData = collectCoplanarFaceTriangles(mesh.geometry, hit.faceIndex);
+        if (faceData.trianglePositions.length < 9) return false;
+        mesh.updateMatrixWorld(true);
+        const worldTris = new Float32Array(faceData.trianglePositions.length);
+        const tv = new THREE.Vector3();
+        for (let i = 0; i < faceData.trianglePositions.length; i += 3) {
+          tv.set(
+            faceData.trianglePositions[i],
+            faceData.trianglePositions[i + 1],
+            faceData.trianglePositions[i + 2]
+          ).applyMatrix4(mesh.matrixWorld);
+          worldTris[i] = tv.x;
+          worldTris[i + 1] = tv.y;
+          worldTris[i + 2] = tv.z;
+        }
+        const normalMat = new THREE.Matrix3().getNormalMatrix(mesh.matrixWorld);
+        const worldNormal = faceData.normal.clone().applyMatrix3(normalMat).normalize();
+        const loop = extractCoplanarBoundaryLoop(worldTris, worldNormal);
+        if (!loop) {
+          propsRef.current.onToast?.('未识别到该表面的有效闭合外边界');
+          return false;
+        }
+
+        if (startDrag) {
+          dragState.mode = 'offset_drag';
+          dragState.offsetKind = 'face';
+          dragState.offsetNode = node;
+          dragState.offsetFaceLoop = loop;
+          dragState.offsetOrigin = loop.origin;
+          dragState.offsetU = loop.u;
+          dragState.offsetV = loop.v;
+          dragState.offsetNormal = loop.normal;
+          dragState.offsetPts2D = loop.loop2D;
+          dragState.offsetClosed = true;
+          dragState.offsetIsCircle = false;
+          dragState.offsetDistance = -0.05;
+          dragState.offsetValid = true;
+          orbit.enabled = false;
+        }
+
+        offsetDraftRef.current.active = true;
+        offsetDraftRef.current.kind = 'face';
+        offsetDraftRef.current.node = node;
+        offsetDraftRef.current.faceLoop = loop;
+        offsetDraftRef.current.sourceLabel = node.name;
+
+        propsRef.current.onSelect({ nodeId: node.id, subType: 'face' });
+        propsRef.current.onActiveDimensionChange?.({
+          targetType: 'offset',
+          nodeId: node.id,
+          summary: `表面偏移 ${node.name} · 可输入数值执行`,
+          lengthMeters: -0.05,
+        });
+        renderOffsetPreview(loop.loop2D, true, loop.origin, loop.u, loop.v, loop.normal, -0.05, false);
+        return true;
+      }
+      return false;
+    };
+
+    const performPolylinePickAt = (clientX: number, clientY: number) => {
+      const sPlane = propsRef.current.sketchPlane;
+      const lockedPlane =
+        polylineRef.current.length > 0 && polylineNormalRef.current
+          ? {
+              origin: new THREE.Vector3(...polylineRef.current[0]),
+              normal: new THREE.Vector3(...polylineNormalRef.current),
+            }
+          : undefined;
+      const res = resolveDrawPoint(clientX, clientY, sPlane, lockedPlane);
+      if (!res) return;
+      const pt3D = res.snap.point;
+      const nextPts: [number, number, number][] = [
+        ...polylineRef.current,
+        [pt3D.x, pt3D.y, pt3D.z],
+      ];
+      const is3D =
+        polylineIs3DRef.current ||
+        res.hitSolid ||
+        Math.abs(getPlaneOffsetFromWorld(pt3D, sPlane)) > 0.008;
+      if (!polylineNormalRef.current) {
+        setPolylineSurfaceNormal([res.normal.x, res.normal.y, res.normal.z]);
+      }
+      setPolylineIs3D(is3D);
+      setPolylinePoints(nextPts);
+
+      clearPreview();
+      if (nextPts.length >= 2) {
+        const worldPts = nextPts.map((p) => new THREE.Vector3(...p));
+        const line = new THREE.Line(
+          new THREE.BufferGeometry().setFromPoints(worldPts),
+          new THREE.LineBasicMaterial({ color: '#F59E0B', depthTest: false })
+        );
+        line.renderOrder = 40;
+        previewGroup.add(line);
+        const segLen = worldPts[worldPts.length - 2].distanceTo(worldPts[worldPts.length - 1]);
+        propsRef.current.onActiveDimensionChange?.({
+          targetType: 'polyline_next',
+          sketchType: is3D ? 'line3d' : 'line',
+          summary: `当前段 ${formatLength(segLen, propsRef.current.unit)} · 继续点选或输入下一段`,
+          lengthMeters: segLen,
+          angleDeg: 0,
+        });
+      } else {
+        propsRef.current.onActiveDimensionChange?.({
+          targetType: 'polyline_next',
+          sketchType: is3D ? 'line3d' : 'line',
+          summary: '已定起点 · 输入长度与角度',
+          lengthMeters: 0.5,
+          angleDeg: 0,
+        });
+      }
+      requestRender();
+    };
+
+    const performMeasurePickAt = (clientX: number, clientY: number) => {
+      const sPlane = propsRef.current.sketchPlane;
+      const res = resolveDrawPoint(clientX, clientY, sPlane);
+      if (!res) return;
+      const pt = res.snap.point;
+      if (dragState.mode !== 'measure_wait_second' || !dragState.measureStart) {
+        dragState.mode = 'measure_wait_second';
+        dragState.measureStart = pt;
+        clearPreview();
+        const dot = new THREE.Mesh(
+          new THREE.SphereGeometry(0.035, 12, 12),
+          new THREE.MeshBasicMaterial({ color: '#F59E0B', depthTest: false })
+        );
+        dot.position.copy(pt);
+        dot.renderOrder = 45;
+        previewGroup.add(dot);
+        propsRef.current.onToolHintChange({
+          cursorPos: pt.toArray() as [number, number, number],
+          liveDelta: `[${res.snap.label}] 已定起点，点击第二点完成测量`,
+        });
+        requestRender();
+      } else {
+        const p1 = dragState.measureStart;
+        const p2 = pt;
+        const dist = p1.distanceTo(p2);
+        clearPreview();
+        dragState.mode = 'none';
+        dragState.measureStart = undefined;
+        if (dist > 0.002) {
+          propsRef.current.onAddMeasurement({
+            id: uid('meas'),
+            p1: [p1.x, p1.y, p1.z],
+            p2: [p2.x, p2.y, p2.z],
+            type: 'distance',
+            distanceMeters: dist,
+          });
+        }
+        propsRef.current.onToolHintChange({
+          cursorPos: null,
+          liveDelta: formatLength(dist, propsRef.current.unit),
+        });
+        requestRender();
+      }
+    };
+
+    const performTapePickAt = (clientX: number, clientY: number) => {
+      const sPlane = propsRef.current.sketchPlane;
+      const res = resolveDrawPoint(clientX, clientY, sPlane);
+      if (!res) return;
+      const pt = res.snap.point;
+      if (dragState.mode !== 'tape_wait_second' || !dragState.tapeStart) {
+        dragState.mode = 'tape_wait_second';
+        dragState.tapeStart = pt.clone();
+        dragState.tapeBaseEdge =
+          (res.snap.kind === 'edge' || res.snap.kind === 'guide') && res.snap.edge
+            ? res.snap.edge
+            : undefined;
+        dragState.tapePlaneNormal = res.normal.clone();
+        tapeDraftRef.current.waitingSecond = true;
+        tapeDraftRef.current.start = pt.clone();
+        tapeDraftRef.current.lastHover = pt.clone();
+        tapeDraftRef.current.baseEdge = dragState.tapeBaseEdge;
+        tapeDraftRef.current.planeNormal = res.normal.clone();
+        clearPreview();
+        const dot = new THREE.Mesh(
+          new THREE.SphereGeometry(0.032, 12, 12),
+          new THREE.MeshBasicMaterial({ color: '#38BDF8', depthTest: false })
+        );
+        dot.position.copy(pt);
+        dot.renderOrder = 45;
+        previewGroup.add(dot);
+        propsRef.current.onToolHintChange({
+          cursorPos: pt.toArray() as [number, number, number],
+          liveDelta: dragState.tapeBaseEdge
+            ? `[${res.snap.label}] 垂直拖出平行参考线，或输入距离`
+            : `[${res.snap.label}] 点选第二点生成卷尺参考线`,
+        });
+        propsRef.current.onActiveDimensionChange?.({
+          targetType: 'guide',
+          summary: dragState.tapeBaseEdge ? '偏移距离 500 mm' : '卷尺距离 500 mm',
+          lengthMeters: 0.5,
+        });
+        requestRender();
+      } else {
+        const p1 = dragState.tapeStart;
+        const p2 = pt;
+        const baseEdge = dragState.tapeBaseEdge;
+        clearPreview();
+        dragState.mode = 'none';
+        dragState.tapeStart = undefined;
+        dragState.tapeBaseEdge = undefined;
+        tapeDraftRef.current.waitingSecond = false;
+        tapeDraftRef.current.start = null;
+        tapeDraftRef.current.baseEdge = undefined;
+        if (baseEdge) {
+          const edgeDir = baseEdge[1].clone().sub(baseEdge[0]).normalize();
+          const toP2 = p2.clone().sub(p1);
+          const along = edgeDir.clone().multiplyScalar(toP2.dot(edgeDir));
+          const perpVec = toP2.clone().sub(along);
+          const offsetDist = perpVec.length();
+          if (offsetDist > 0.005) {
+            const perpDir = perpVec.clone().normalize();
+            const midRef = p1.clone().add(perpVec);
+            const g1 = midRef.clone().addScaledVector(edgeDir, -8);
+            const g2 = midRef.clone().addScaledVector(edgeDir, 8);
+            propsRef.current.onAddGuide({
+              id: uid('guide'),
+              p1: [g1.x, g1.y, g1.z],
+              p2: [g2.x, g2.y, g2.z],
+              kind: 'parallel',
+              distanceMeters: offsetDist,
+              origin: [p1.x, p1.y, p1.z],
+              dir: [perpDir.x, perpDir.y, perpDir.z],
+            });
+          }
+        } else {
+          const dist = p1.distanceTo(p2);
+          if (dist > 0.005) {
+            const dir = p2.clone().sub(p1).normalize();
+            propsRef.current.onAddGuide({
+              id: uid('guide'),
+              p1: [p1.x, p1.y, p1.z],
+              p2: [p2.x, p2.y, p2.z],
+              kind: 'segment',
+              distanceMeters: dist,
+              origin: [p1.x, p1.y, p1.z],
+              dir: [dir.x, dir.y, dir.z],
+            });
+          }
+        }
+        requestRender();
+      }
+    };
+
+    const performFollowMePickAt = (clientX: number, clientY: number) => {
+      const hits = getSceneRaycast(clientX, clientY);
+      if (hits.length === 0) return;
+      const nodeId = hits[0].object.userData.nodeId as string;
+      const node = propsRef.current.nodes.find((n) => n.id === nodeId);
+      if (!node) return;
+      const curProfileId = followProfileIdRef.current;
+      if (!curProfileId) {
+        if (!isValidFollowMeProfile(node)) {
+          propsRef.current.onToast?.('第 1 步请先点选一个闭合的 2D 截面草图（如圆、矩形或多边形）');
+          return;
+        }
+        setFollowProfileId(node.id);
+        propsRef.current.onSelect({ nodeId: node.id, subType: 'object' });
+        propsRef.current.onToolHintChange({
+          cursorPos: null,
+          liveDelta: `已选截面「${node.name}」· 请点选引导路径草图`,
+        });
+        return;
+      }
+      if (node.id === curProfileId) {
+        propsRef.current.onToast?.('引导路径不能与截面为同一草图，请点选另一条草图路径');
+        return;
+      }
+      if (!isValidFollowMePath(node)) {
+        propsRef.current.onToast?.('第 2 步请点选草图路径（直线、多段线、矩形、圆或多边形）');
+        return;
+      }
+      const profileNode = propsRef.current.nodes.find((n) => n.id === curProfileId);
+      if (!profileNode) {
+        setFollowProfileId(null);
+        return;
+      }
+      const meshData = buildFollowMeMesh(profileNode, node, propsRef.current.nodes, {
+        smoothNormals: false,
+        explodeFactor: propsRef.current.explodeFactor,
+      });
+      if (!meshData) {
+        propsRef.current.onToast?.('路径跟随生成失败，请检查截面与路径几何');
+        return;
+      }
+      clearPreview();
+      const newNode: SceneNode = {
+        id: uid('fm'),
+        name: `${profileNode.name} 沿路径`,
+        kind: 'custom_mesh',
+        parentId: null,
+        layerId: propsRef.current.activeLayerId,
+        visible: true,
+        locked: false,
+        position: meshData.center,
+        rotation: [0, 0, 0],
+        scale: [1, 1, 1],
+        color: '#38BDF8',
+        roughness: 0.42,
+        metalness: 0.25,
+        positions: meshData.positions,
+        indices: meshData.indices,
+      };
+      propsRef.current.onAddNode(newNode);
+      propsRef.current.onSelect({ nodeId: newNode.id, subType: 'object' });
+      setFollowProfileId(null);
+      followHoverPathRef.current = null;
+      propsRef.current.onToast?.(`已生成路径跟随实体「${newNode.name}」`);
+    };
+
+    const performDrawAimRelease = (aimX: number, aimY: number) => {
+      const tMode = propsRef.current.toolMode;
+      const sPlane = propsRef.current.sketchPlane;
+      if (pendingDrawAnchor && pendingDrawAnchor.tMode === tMode) {
+        const a = pendingDrawAnchor;
+        const lockedPlane =
+          tMode === 'draw_line'
+            ? { origin: a.p1_3d, normal: a.surfaceNormal }
+            : { origin: plane2DToWorld(0, 0, a.plane, a.planeOffset), normal: getPlaneNormal(a.plane) };
+        const res = resolveDrawPoint(aimX, aimY, a.plane, lockedPlane);
+        pendingDrawAnchor = null;
+        clearPreview();
+        if (res) {
+          const end3D = res.snap.point;
+          const end2D = worldToPlane2D(end3D, a.plane);
+          commitDrawShape(
+            tMode,
+            a.p1_2d,
+            end2D,
+            a.p1_3d,
+            end3D,
+            a.plane,
+            a.planeOffset,
+            a.onSurface || res.hitSolid,
+            a.surfaceNormal
+          );
+        }
+        propsRef.current.onToolHintChange({ cursorPos: null, liveDelta: null });
+        requestRender();
+      } else {
+        const res = resolveDrawPoint(aimX, aimY, sPlane);
+        if (!res) return;
+        const startPt = res.snap.point;
+        const effPlane = res.hitSolid ? getDominantSketchPlane(res.normal) : sPlane;
+        const off = getPlaneOffsetFromWorld(startPt, effPlane);
+        const p2d = worldToPlane2D(startPt, effPlane);
+        pendingDrawAnchor = {
+          tMode,
+          p1_2d: p2d,
+          p1_3d: startPt.clone(),
+          plane: effPlane,
+          planeOffset: off,
+          onSurface: res.hitSolid || Math.abs(off) > 0.008,
+          surfaceNormal: res.normal.clone(),
+        };
+        clearPreview();
+        const dot = new THREE.Mesh(
+          new THREE.SphereGeometry(0.032, 12, 12),
+          new THREE.MeshBasicMaterial({ color: '#F59E0B', depthTest: false })
+        );
+        dot.position.copy(startPt);
+        dot.renderOrder = 45;
+        previewGroup.add(dot);
+        propsRef.current.onToolHintChange({
+          cursorPos: [startPt.x, startPt.y, startPt.z],
+          liveDelta: `[${res.snap.label}] 已定起点，请长按或点选终点`,
+        });
+        requestRender();
+      }
+    };
+
+    const updateCrosshairAim = (clientX: number, clientY: number) => {
+      const coords = computeAimCoords(clientX, clientY);
+      crosshairCtrl.fingerX = clientX;
+      crosshairCtrl.fingerY = clientY;
+      crosshairCtrl.aimX = coords.aimX;
+      crosshairCtrl.aimY = coords.aimY;
+
+      const tMode = propsRef.current.toolMode;
+      const sPlane = propsRef.current.sketchPlane;
+      let snapLabel: string | null = null;
+      let snapColor = '#22D3EE';
+      let modeLabel: string | null = null;
+
+      if (tMode === 'extend') {
+        const ext = renderExtendPreviewAt(coords.aimX, coords.aimY);
+        snapLabel = ext.snapLabel;
+        snapColor = ext.snapColor;
+        modeLabel = '延伸瞄准';
+      } else if (tMode === 'move' && moveSubModeRef.current === 'base_point') {
+        const snap = renderBasePointMovePreview(coords.aimX, coords.aimY);
+        snapLabel = snap ? snap.label : null;
+        snapColor = snap ? SNAP_COLORS[snap.kind] : '#22D3EE';
+        modeLabel = moveBasePointRef.current ? '目标端点' : '移动基点';
+      } else if (tMode.startsWith('draw_') || tMode === 'measure' || tMode === 'tape_measure') {
+        const anchor = pendingDrawAnchor && pendingDrawAnchor.tMode === tMode ? pendingDrawAnchor : null;
+        const lockedPlane =
+          anchor
+            ? tMode === 'draw_line'
+              ? { origin: anchor.p1_3d, normal: anchor.surfaceNormal }
+              : { origin: plane2DToWorld(0, 0, anchor.plane, anchor.planeOffset), normal: getPlaneNormal(anchor.plane) }
+            : tMode === 'draw_polyline' && polylineRef.current.length > 0 && polylineNormalRef.current
+              ? {
+                  origin: new THREE.Vector3(...polylineRef.current[0]),
+                  normal: new THREE.Vector3(...polylineNormalRef.current),
+                }
+              : undefined;
+        const res = resolveDrawPoint(coords.aimX, coords.aimY, anchor?.plane ?? sPlane, lockedPlane);
+        if (res) {
+          updateSnapIndicator(res.snap, res.normal);
+          snapLabel = res.snap.kind !== 'grid' && res.snap.kind !== 'surface' ? res.snap.label : null;
+          snapColor = SNAP_COLORS[res.snap.kind];
+          if (anchor) {
+            const p2d = worldToPlane2D(res.snap.point, anchor.plane);
+            renderDrawPreview(
+              anchor.p1_2d,
+              p2d,
+              anchor.p1_3d,
+              res.snap.point,
+              tMode,
+              anchor.plane,
+              anchor.planeOffset,
+              anchor.onSurface || res.hitSolid,
+              anchor.surfaceNormal
+            );
+          } else if (tMode === 'draw_polyline' && polylineRef.current.length > 0) {
+            clearPreview();
+            const existingWorld = polylineRef.current.map((p) => new THREE.Vector3(...p));
+            const line = new THREE.Line(
+              new THREE.BufferGeometry().setFromPoints([...existingWorld, res.snap.point]),
+              new THREE.LineBasicMaterial({ color: '#F59E0B', depthTest: false })
+            );
+            line.renderOrder = 40;
+            previewGroup.add(line);
+            const segDist = existingWorld[existingWorld.length - 1].distanceTo(res.snap.point);
+            propsRef.current.onToolHintChange({
+              cursorPos: [res.snap.point.x, res.snap.point.y, res.snap.point.z],
+              liveDelta: `[${res.snap.label}] ${formatLength(segDist, propsRef.current.unit)}`,
+            });
+            requestRender();
+          } else {
+            propsRef.current.onToolHintChange({
+              cursorPos: [res.snap.point.x, res.snap.point.y, res.snap.point.z],
+              liveDelta: snapLabel ? `[${snapLabel}] 松开定位于十字光标处` : '松开定位于十字光标处',
+            });
+            requestRender();
+          }
+        }
+        modeLabel = anchor ? '定终点' : '十字瞄准';
+      } else {
+        // Select / Offset / Push-Pull / Follow-Me / Move precision picking
+        const hits = getSceneRaycast(coords.aimX, coords.aimY);
+        if (hits.length > 0) {
+          const hitNodeId = hits[0].object.userData.nodeId as string;
+          const hitNode = propsRef.current.nodes.find((n) => n.id === hitNodeId);
+          snapLabel = hitNode ? hitNode.name : '目标';
+          snapColor = '#22D3EE';
+          propsRef.current.onToolHintChange({
+            cursorPos: [hits[0].point.x, hits[0].point.y, hits[0].point.z],
+            liveDelta: hitNode ? `松开选中「${hitNode.name}」` : null,
+          });
+        } else {
+          snapLabel = null;
+          propsRef.current.onToolHintChange({ cursorPos: null, liveDelta: '移动十字光标对准物体或线条' });
+        }
+        modeLabel = tMode === 'select' ? '精密点选' : null;
+      }
+
+      setCrosshair({
+        active: true,
+        fingerX: coords.fingerX,
+        fingerY: coords.fingerY,
+        aimX: coords.aimLocalX,
+        aimY: coords.aimLocalY,
+        snapLabel,
+        snapColor,
+        modeLabel,
+      });
+    };
+
     const handlePointerDown = (e: PointerEvent) => {
+      crosshairCtrl.activePointers.add(e.pointerId);
+      if (crosshairCtrl.activePointers.size > 1) {
+        // Multi-touch pinch/zoom cancels long-press crosshair immediately
+        hideCrosshair();
+        dragState.mode = 'none';
+        orbit.enabled = true;
+        return;
+      }
+
       if (e.button !== 0 && e.pointerType === 'mouse') return;
       if (transform.dragging) return;
 
@@ -1818,12 +3133,56 @@ export const CADViewport = React.forwardRef<CADViewportHandle, CADViewportProps>
       const tMode = propsRef.current.toolMode;
       const sPlane = propsRef.current.sketchPlane;
 
-      // 2D & 3D Surface Sketch Drag Creation
+      // Schedule AutoCAD long-press crosshair (offset above finger) across drawing, selecting, extend, move, offset, push_pull, measure, tape_measure, follow_me
+      const canCrosshair = !transform.axis;
+      if (canCrosshair) {
+        cancelCrosshairTimer();
+        crosshairCtrl.pending = true;
+        crosshairCtrl.pointerId = e.pointerId;
+        crosshairCtrl.startX = e.clientX;
+        crosshairCtrl.startY = e.clientY;
+        crosshairCtrl.wasOrbitEnabled = orbit.enabled;
+        const holdX = e.clientX;
+        const holdY = e.clientY;
+        crosshairCtrl.timer = window.setTimeout(() => {
+          crosshairCtrl.timer = 0;
+          if (!crosshairCtrl.pending || crosshairCtrl.activePointers.size > 1 || transform.dragging) return;
+          crosshairCtrl.pending = false;
+          // Cancel any in-flight drag start triggered immediately on pointerdown so crosshair cleanly takes over
+          if (dragState.mode === 'draw_drag' || dragState.mode === 'direct_move' || dragState.mode === 'push_pull' || dragState.mode === 'offset_drag') {
+            dragState.mode = 'none';
+            clearPreview();
+          }
+          crosshairCtrl.active = true;
+          orbit.enabled = false;
+          updateCrosshairAim(holdX, holdY);
+        }, CROSSHAIR_HOLD_MS);
+      }
+
+      // If user previously placed a start anchor via long-press crosshair, complete shape on tap!
+      if (
+        (tMode === 'draw_line' || tMode === 'draw_rect' || tMode === 'draw_circle' || tMode === 'draw_polygon') &&
+        pendingDrawAnchor &&
+        pendingDrawAnchor.tMode === tMode
+      ) {
+        return;
+      }
+
+      // Endpoint-to-Endpoint Move Mode
+      if (tMode === 'move' && moveSubModeRef.current === 'base_point') {
+        return;
+      }
+
+      // Extend Mode (commit on pointerup so long-press crosshair can aim first!)
+      if (tMode === 'extend') {
+        return;
+      }
+
+      // 2D & 3D Surface Sketch Drag Creation (mouse/direct drag)
       if (tMode === 'draw_line' || tMode === 'draw_rect' || tMode === 'draw_circle' || tMode === 'draw_polygon') {
         const res = resolveDrawPoint(e.clientX, e.clientY, sPlane);
         if (res) {
           const startPt = res.snap.point;
-          const onSurface = res.hitSolid || res.snap.kind === 'endpoint' || res.snap.kind === 'edge' || res.snap.kind === 'center' || res.snap.kind === 'midpoint';
           const effectivePlane = res.hitSolid ? getDominantSketchPlane(res.normal) : sPlane;
           const planeOffset = getPlaneOffsetFromWorld(startPt, effectivePlane);
           const p2d = worldToPlane2D(startPt, effectivePlane);
@@ -1837,7 +3196,6 @@ export const CADViewport = React.forwardRef<CADViewportHandle, CADViewportProps>
           dragState.drawEnd3D = startPt.clone();
           dragState.drawStart2D = p2d;
           dragState.drawEnd2D = p2d;
-          void onSurface;
           orbit.enabled = false;
           renderDrawPreview(
             p2d,
@@ -1854,460 +3212,43 @@ export const CADViewport = React.forwardRef<CADViewportHandle, CADViewportProps>
         return;
       }
 
-      // Polyline Tap Point (supports 2D plane + 3D surfaces)
-      if (tMode === 'draw_polyline') {
-        const lockedPlane =
-          polylineRef.current.length > 0 && polylineNormalRef.current
-            ? {
-                origin: new THREE.Vector3(...polylineRef.current[0]),
-                normal: new THREE.Vector3(...polylineNormalRef.current),
-              }
-            : undefined;
-        const res = resolveDrawPoint(e.clientX, e.clientY, sPlane, lockedPlane);
-        if (res) {
-          const isPointSnapped =
-            res.snap.kind === 'endpoint' || res.snap.kind === 'center' || res.snap.kind === 'midpoint';
-          const last3D =
-            polylineRef.current.length > 0
-              ? new THREE.Vector3(...polylineRef.current[polylineRef.current.length - 1])
-              : null;
-          const aligned = applyEndpointAxisAlignment(res.snap.point, last3D, isPointSnapped);
-          const pt3D = aligned.point;
-          const nextPts: [number, number, number][] = [
-            ...polylineRef.current,
-            [pt3D.x, pt3D.y, pt3D.z],
-          ];
-          const is3D =
-            polylineIs3DRef.current ||
-            res.hitSolid ||
-            Math.abs(getPlaneOffsetFromWorld(pt3D, sPlane)) > 0.008;
-          if (!polylineNormalRef.current) {
-            setPolylineSurfaceNormal([res.normal.x, res.normal.y, res.normal.z]);
-          }
-          setPolylineIs3D(is3D);
-          setPolylinePoints(nextPts);
-
-          clearPreview();
-          if (nextPts.length >= 2) {
-            const worldPts = nextPts.map((p) => new THREE.Vector3(...p));
-            const line = new THREE.Line(
-              new THREE.BufferGeometry().setFromPoints(worldPts),
-              new THREE.LineBasicMaterial({ color: '#F59E0B', depthTest: false })
-            );
-            line.renderOrder = 40;
-            previewGroup.add(line);
-            const segLen = worldPts[worldPts.length - 2].distanceTo(worldPts[worldPts.length - 1]);
-            propsRef.current.onActiveDimensionChange?.({
-              targetType: 'polyline_next',
-              sketchType: is3D ? 'line3d' : 'line',
-              summary: `当前段 ${formatLength(segLen, propsRef.current.unit)} · 继续点选或输入下一段`,
-              lengthMeters: segLen,
-              angleDeg: 0,
-            });
-          } else {
-            propsRef.current.onActiveDimensionChange?.({
-              targetType: 'polyline_next',
-              sketchType: is3D ? 'line3d' : 'line',
-              summary: '已定起点 · 输入长度与角度',
-              lengthMeters: 0.5,
-              angleDeg: 0,
-            });
-          }
-          requestRender();
-        }
+      // Polyline, Measure, Tape Measure (defer to pointerup so long-press crosshair can aim accurately before commit)
+      if (tMode === 'draw_polyline' || tMode === 'measure' || tMode === 'tape_measure') {
         return;
       }
 
-      // Measurement Tool (Tap P1 -> Tap P2, auto-snapping to endpoints, centers, midpoints, and outer edges)
-      if (tMode === 'measure') {
-        const res = resolveDrawPoint(e.clientX, e.clientY, sPlane);
-        if (!res) return;
-        const pt = res.snap.point;
-
-        if (dragState.mode !== 'measure_wait_second' || !dragState.measureStart) {
-          dragState.mode = 'measure_wait_second';
-          dragState.measureStart = pt;
-          clearPreview();
-          const dot = new THREE.Mesh(
-            new THREE.SphereGeometry(0.035, 12, 12),
-            new THREE.MeshBasicMaterial({ color: '#F59E0B', depthTest: false })
-          );
-          dot.position.copy(pt);
-          dot.renderOrder = 45;
-          previewGroup.add(dot);
-          propsRef.current.onToolHintChange({
-            cursorPos: pt.toArray() as [number, number, number],
-            liveDelta: `[${res.snap.label}] 已定起点，点击第二点完成测量`,
-          });
-          requestRender();
-        } else {
-          const p1 = dragState.measureStart;
-          const p2 = pt;
-          const dist = p1.distanceTo(p2);
-          clearPreview();
-          dragState.mode = 'none';
-          dragState.measureStart = undefined;
-          if (dist > 0.002) {
-            propsRef.current.onAddMeasurement({
-              id: uid('meas'),
-              p1: [p1.x, p1.y, p1.z],
-              p2: [p2.x, p2.y, p2.z],
-              type: 'distance',
-              distanceMeters: dist,
-            });
-          }
-          propsRef.current.onToolHintChange({
-            cursorPos: null,
-            liveDelta: formatLength(dist, propsRef.current.unit),
-          });
-          requestRender();
-        }
-        return;
-      }
-
-      // SketchUp-style Tape Measure Tool (Segment guide or Edge-offset parallel construction guide)
-      if (tMode === 'tape_measure') {
-        const res = resolveDrawPoint(e.clientX, e.clientY, sPlane);
-        if (!res) return;
-        const pt = res.snap.point;
-
-        if (dragState.mode !== 'tape_wait_second' || !dragState.tapeStart) {
-          dragState.mode = 'tape_wait_second';
-          dragState.tapeStart = pt.clone();
-          dragState.tapeBaseEdge =
-            (res.snap.kind === 'edge' || res.snap.kind === 'guide') && res.snap.edge
-              ? res.snap.edge
-              : undefined;
-          dragState.tapePlaneNormal = res.normal.clone();
-
-          tapeDraftRef.current.waitingSecond = true;
-          tapeDraftRef.current.start = pt.clone();
-          tapeDraftRef.current.lastHover = pt.clone();
-          tapeDraftRef.current.baseEdge = dragState.tapeBaseEdge;
-          tapeDraftRef.current.planeNormal = res.normal.clone();
-
-          clearPreview();
-          const dot = new THREE.Mesh(
-            new THREE.SphereGeometry(0.032, 12, 12),
-            new THREE.MeshBasicMaterial({ color: '#38BDF8', depthTest: false })
-          );
-          dot.position.copy(pt);
-          dot.renderOrder = 45;
-          previewGroup.add(dot);
-
-          const startHint = dragState.tapeBaseEdge
-            ? `[${res.snap.label}] 垂直拖出平行参考线，或顶部输入距离`
-            : `[${res.snap.label}] 点选第二点生成卷尺参考线`;
-          propsRef.current.onToolHintChange({
-            cursorPos: pt.toArray() as [number, number, number],
-            liveDelta: startHint,
-          });
-          propsRef.current.onActiveDimensionChange?.({
-            targetType: 'guide',
-            summary: dragState.tapeBaseEdge ? '偏移距离 500 mm' : '卷尺距离 500 mm',
-            lengthMeters: 0.5,
-          });
-          requestRender();
-        } else {
-          const p1 = dragState.tapeStart;
-          const p2 = pt;
-          const baseEdge = dragState.tapeBaseEdge;
-          clearPreview();
-          dragState.mode = 'none';
-          dragState.tapeStart = undefined;
-          dragState.tapeBaseEdge = undefined;
-          tapeDraftRef.current.waitingSecond = false;
-          tapeDraftRef.current.start = null;
-          tapeDraftRef.current.baseEdge = undefined;
-
-          if (baseEdge) {
-            const edgeDir = baseEdge[1].clone().sub(baseEdge[0]).normalize();
-            const toP2 = p2.clone().sub(p1);
-            const along = edgeDir.clone().multiplyScalar(toP2.dot(edgeDir));
-            const perpVec = toP2.clone().sub(along);
-            const offsetDist = perpVec.length();
-            if (offsetDist > 0.005) {
-              const perpDir = perpVec.clone().normalize();
-              const midRef = p1.clone().add(perpVec);
-              const g1 = midRef.clone().addScaledVector(edgeDir, -8);
-              const g2 = midRef.clone().addScaledVector(edgeDir, 8);
-              propsRef.current.onAddGuide({
-                id: uid('guide'),
-                p1: [g1.x, g1.y, g1.z],
-                p2: [g2.x, g2.y, g2.z],
-                kind: 'parallel',
-                distanceMeters: offsetDist,
-                origin: [p1.x, p1.y, p1.z],
-                dir: [perpDir.x, perpDir.y, perpDir.z],
-              });
-              propsRef.current.onToolHintChange({
-                cursorPos: null,
-                liveDelta: `平行参考线 ${formatLength(offsetDist, propsRef.current.unit)}`,
-              });
-            }
-          } else {
-            const dist = p1.distanceTo(p2);
-            if (dist > 0.005) {
-              const dir = p2.clone().sub(p1).normalize();
-              propsRef.current.onAddGuide({
-                id: uid('guide'),
-                p1: [p1.x, p1.y, p1.z],
-                p2: [p2.x, p2.y, p2.z],
-                kind: 'segment',
-                distanceMeters: dist,
-                origin: [p1.x, p1.y, p1.z],
-                dir: [dir.x, dir.y, dir.z],
-              });
-              propsRef.current.onToolHintChange({
-                cursorPos: null,
-                liveDelta: `卷尺 ${formatLength(dist, propsRef.current.unit)}`,
-              });
-            }
-          }
-          requestRender();
-        }
-        return;
-      }
-
-      // Push/Pull Tool
+      // Push/Pull Tool (supports live drag OR tap-to-open immediate numeric input)
       if (tMode === 'push_pull') {
-        const hits = getSceneRaycast(e.clientX, e.clientY);
-        if (hits.length > 0) {
-          const hit = hits[0];
-          const nodeId = hit.object.userData.nodeId as string;
-          const node = propsRef.current.nodes.find((n) => n.id === nodeId);
-          if (node && !node.locked) {
-            let localNorm = new THREE.Vector3(0, 1, 0);
-            if (hit.face) {
-              localNorm.copy(hit.face.normal).normalize();
-            }
-            dragState.mode = 'push_pull';
-            dragState.pushNode = node;
-            dragState.pushNormalLocal = localNorm;
-            orbit.enabled = false;
-            propsRef.current.onSelect({ nodeId: node.id, subType: 'face' });
-          }
-        }
+        activatePushPullTarget(e.clientX, e.clientY, true);
         return;
       }
 
-      // Offset Tool (supports 2D/3D sketches & 3D planar solid faces)
+      // Offset Tool (supports live drag OR tap-to-open immediate numeric input)
       if (tMode === 'offset') {
-        const hits = getSceneRaycast(e.clientX, e.clientY);
-        if (hits.length === 0) {
-          clearPreview();
-          offsetDraftRef.current.active = false;
-          propsRef.current.onActiveDimensionChange?.(null);
-          return;
-        }
-        const hit = hits[0];
-        const nodeId = hit.object.userData.nodeId as string;
-        const node = propsRef.current.nodes.find((n) => n.id === nodeId);
-        if (!node) return;
-
-        if (node.kind === 'sketch') {
-          const worldPts = buildSketchOutlinePoints(node).map((p) => {
-            const obj = nodeObjectsRef.current.get(node.id);
-            return obj ? p.clone().applyMatrix4(obj.matrixWorld) : p.clone();
-          });
-          const closed = Boolean(node.closed);
-          const ptsUnique = closed && worldPts.length > 2 ? worldPts.slice(0, -1) : worldPts;
-          if (ptsUnique.length < (closed ? 3 : 2)) return;
-
-          let nVec = new THREE.Vector3(0, 1, 0);
-          if (node.sketchPoints3D && node.sketchPoints3D.length >= 2 && node.surfaceNormal) {
-            nVec.set(...node.surfaceNormal).normalize();
-          } else {
-            const plane = node.sketchPlane ?? 'XZ';
-            nVec = getPlaneNormal(plane);
-            const obj = nodeObjectsRef.current.get(node.id);
-            if (obj) {
-              const qRot = new THREE.Quaternion();
-              obj.getWorldQuaternion(qRot);
-              nVec.applyQuaternion(qRot).normalize();
-            }
-          }
-          const origin = new THREE.Vector3();
-          for (const p of ptsUnique) origin.add(p);
-          origin.divideScalar(ptsUnique.length);
-          const { u, v, n } = getSurfaceTangentBasis([nVec.x, nVec.y, nVec.z]);
-          const pts2D: [number, number][] = ptsUnique.map((p) => {
-            const rel = p.clone().sub(origin);
-            return [rel.dot(u), rel.dot(v)];
-          });
-
-          dragState.mode = 'offset_drag';
-          dragState.offsetKind = 'sketch';
-          dragState.offsetNode = node;
-          dragState.offsetOrigin = origin;
-          dragState.offsetU = u;
-          dragState.offsetV = v;
-          dragState.offsetNormal = n;
-          dragState.offsetPts2D = pts2D;
-          dragState.offsetClosed = closed;
-          dragState.offsetIsCircle = node.sketchType === 'circle';
-          dragState.offsetDistance = 0;
-          dragState.offsetValid = false;
-
-          offsetDraftRef.current.active = true;
-          offsetDraftRef.current.kind = 'sketch';
-          offsetDraftRef.current.node = node;
-          offsetDraftRef.current.faceLoop = undefined;
-          offsetDraftRef.current.sourceLabel = node.name;
-          orbit.enabled = false;
-
-          propsRef.current.onSelect({ nodeId: node.id, subType: 'object' });
-          propsRef.current.onActiveDimensionChange?.({
-            targetType: 'offset',
-            summary: `偏移 ${node.name} · 拖拽或点此输入距离`,
-            lengthMeters: offsetDraftRef.current.lastDistance,
-          });
-          renderOffsetPreview(pts2D, closed, origin, u, v, n, 0.05, node.sketchType === 'circle');
-          return;
-        }
-
-        // 3D solid planar face offset
-        const mesh = hit.object as THREE.Mesh;
-        if (mesh.isMesh && typeof hit.faceIndex === 'number') {
-          const faceData = collectCoplanarFaceTriangles(mesh.geometry, hit.faceIndex);
-          if (faceData.trianglePositions.length < 9) return;
-          mesh.updateMatrixWorld(true);
-          const worldTris = new Float32Array(faceData.trianglePositions.length);
-          const tv = new THREE.Vector3();
-          for (let i = 0; i < faceData.trianglePositions.length; i += 3) {
-            tv.set(
-              faceData.trianglePositions[i],
-              faceData.trianglePositions[i + 1],
-              faceData.trianglePositions[i + 2]
-            ).applyMatrix4(mesh.matrixWorld);
-            worldTris[i] = tv.x;
-            worldTris[i + 1] = tv.y;
-            worldTris[i + 2] = tv.z;
-          }
-          const normalMat = new THREE.Matrix3().getNormalMatrix(mesh.matrixWorld);
-          const worldNormal = faceData.normal.clone().applyMatrix3(normalMat).normalize();
-          const loop = extractCoplanarBoundaryLoop(worldTris, worldNormal);
-          if (!loop) {
-            propsRef.current.onToast?.('未识别到该表面的有效闭合外边界');
-            return;
-          }
-
-          dragState.mode = 'offset_drag';
-          dragState.offsetKind = 'face';
-          dragState.offsetNode = node;
-          dragState.offsetFaceLoop = loop;
-          dragState.offsetOrigin = loop.origin;
-          dragState.offsetU = loop.u;
-          dragState.offsetV = loop.v;
-          dragState.offsetNormal = loop.normal;
-          dragState.offsetPts2D = loop.loop2D;
-          dragState.offsetClosed = true;
-          dragState.offsetIsCircle = false;
-          dragState.offsetDistance = 0;
-          dragState.offsetValid = false;
-
-          offsetDraftRef.current.active = true;
-          offsetDraftRef.current.kind = 'face';
-          offsetDraftRef.current.node = node;
-          offsetDraftRef.current.faceLoop = loop;
-          offsetDraftRef.current.sourceLabel = node.name;
-          orbit.enabled = false;
-
-          propsRef.current.onSelect({ nodeId: node.id, subType: 'face' });
-          propsRef.current.onActiveDimensionChange?.({
-            targetType: 'offset',
-            summary: `表面偏移 ${node.name} · 拖拽或点此输入距离`,
-            lengthMeters: -0.1,
-          });
-          renderOffsetPreview(loop.loop2D, true, loop.origin, loop.u, loop.v, loop.normal, -0.05, false);
-        }
+        activateOffsetTarget(e.clientX, e.clientY, true);
         return;
       }
 
-      // Follow Me Tool (Step 1: pick closed profile sketch -> Step 2: pick path sketch)
+      // Follow Me Tool (defer to pointerup so long-press crosshair can aim accurately)
       if (tMode === 'follow_me') {
-        const hits = getSceneRaycast(e.clientX, e.clientY);
-        if (hits.length === 0) return;
-        const hit = hits[0];
-        const nodeId = hit.object.userData.nodeId as string;
-        const node = propsRef.current.nodes.find((n) => n.id === nodeId);
-        if (!node) return;
-
-        const curProfileId = followProfileIdRef.current;
-        if (!curProfileId) {
-          if (!isValidFollowMeProfile(node)) {
-            propsRef.current.onToast?.('第 1 步请先点选一个闭合的 2D 截面草图（如圆、矩形或多边形）');
-            return;
-          }
-          setFollowProfileId(node.id);
-          propsRef.current.onSelect({ nodeId: node.id, subType: 'object' });
-          propsRef.current.onToolHintChange({
-            cursorPos: null,
-            liveDelta: `已选截面「${node.name}」· 请点选引导路径草图`,
-          });
-          return;
-        }
-
-        // Step 2: pick path sketch
-        if (node.id === curProfileId) {
-          propsRef.current.onToast?.('引导路径不能与截面为同一草图，请点选另一条草图路径');
-          return;
-        }
-        if (!isValidFollowMePath(node)) {
-          propsRef.current.onToast?.('第 2 步请点选草图路径（直线、多段线、矩形、圆或多边形）');
-          return;
-        }
-        const profileNode = propsRef.current.nodes.find((n) => n.id === curProfileId);
-        if (!profileNode) {
-          setFollowProfileId(null);
-          return;
-        }
-        const meshData = buildFollowMeMesh(profileNode, node, propsRef.current.nodes, {
-          smoothNormals: false,
-          explodeFactor: propsRef.current.explodeFactor,
-        });
-        if (!meshData) {
-          propsRef.current.onToast?.('路径跟随生成失败，请检查截面与路径几何');
-          return;
-        }
-        clearPreview();
-        const newNode: SceneNode = {
-          id: uid('fm'),
-          name: `${profileNode.name} 沿路径`,
-          kind: 'custom_mesh',
-          parentId: null,
-          layerId: propsRef.current.activeLayerId,
-          visible: true,
-          locked: false,
-          position: meshData.center,
-          rotation: [0, 0, 0],
-          scale: [1, 1, 1],
-          color: '#38BDF8',
-          roughness: 0.42,
-          metalness: 0.25,
-          positions: meshData.positions,
-          indices: meshData.indices,
-        };
-        propsRef.current.onAddNode(newNode);
-        propsRef.current.onSelect({ nodeId: newNode.id, subType: 'object' });
-        setFollowProfileId(null);
-        followHoverPathRef.current = null;
-        propsRef.current.onToast?.(`已生成路径跟随实体「${newNode.name}」`);
         return;
       }
 
-      // Direct Move Drag (if touching already-selected object while not hitting TransformControls gizmo)
-      if ((tMode === 'move' || tMode === 'select') && propsRef.current.selection.nodeId && !transform.axis) {
+      // Direct Move Drag (smooth 1:1 on plane passing through picked point — zero jump when snap is off!)
+      if (tMode === 'move' && moveSubModeRef.current === 'gizmo' && propsRef.current.selection.nodeId && !transform.axis) {
         const hits = getSceneRaycast(e.clientX, e.clientY);
         const selId = propsRef.current.selection.nodeId;
-        if (hits.length > 0 && hits[0].object.userData.nodeId === selId && tMode === 'move') {
+        if (hits.length > 0 && hits[0].object.userData.nodeId === selId) {
           const obj = nodeObjectsRef.current.get(selId);
-          const planeHit = getWorkPlaneHit(e.clientX, e.clientY, sPlane);
+          const pickWorld = hits[0].point.clone();
+          const planeNormal = getPlaneNormal(sPlane);
+          const planeHit = getCustomPlaneHit(e.clientX, e.clientY, pickWorld, planeNormal);
           if (obj && planeHit) {
             dragState.mode = 'direct_move';
             dragState.nodeId = selId;
             dragState.objStartPos = obj.position.clone();
             dragState.planeStart = planeHit;
+            dragState.drawSurfaceNormal = planeNormal;
             orbit.enabled = false;
           }
         }
@@ -2318,10 +3259,21 @@ export const CADViewport = React.forwardRef<CADViewportHandle, CADViewportProps>
       const distMoved = Math.hypot(e.clientX - dragState.startX, e.clientY - dragState.startY);
       if (distMoved > 4) dragState.moved = true;
 
+      // Active AutoCAD long-press crosshair takes priority while finger slides
+      if (crosshairCtrl.active && crosshairCtrl.pointerId === e.pointerId) {
+        updateCrosshairAim(e.clientX, e.clientY);
+        return;
+      }
+
+      // Cancel pending long-press if user starts panning/orbiting/dragging normally
+      if (crosshairCtrl.pending && distMoved > 10) {
+        cancelCrosshairTimer();
+      }
+
       const tMode = propsRef.current.toolMode;
       const sPlane = propsRef.current.sketchPlane;
 
-      // Live drawing preview (supports 3D surface & 2D plane + endpoint auto-alignment)
+      // Live drawing preview (no auto-alignment dashed helper clutter)
       if (dragState.mode === 'draw_drag' && dragState.drawStart2D && dragState.drawStart3D) {
         const dPlane = dragState.drawPlane ?? sPlane;
         const dOffset = dragState.drawPlaneOffset ?? 0;
@@ -2335,13 +3287,7 @@ export const CADViewport = React.forwardRef<CADViewportHandle, CADViewportProps>
               };
         const res = resolveDrawPoint(e.clientX, e.clientY, dPlane, lockedPlane);
         if (res) {
-          const isPointSnapped =
-            res.snap.kind === 'endpoint' || res.snap.kind === 'center' || res.snap.kind === 'midpoint';
-          const aligned =
-            tMode === 'draw_line'
-              ? applyEndpointAxisAlignment(res.snap.point, dragState.drawStart3D, isPointSnapped)
-              : { point: res.snap.point, guideSegs: [] };
-          const endPt3D = aligned.point;
+          const endPt3D = res.snap.point;
           const p2d = worldToPlane2D(endPt3D, dPlane);
           dragState.drawEnd3D = endPt3D;
           dragState.drawEnd2D = p2d;
@@ -2355,25 +3301,60 @@ export const CADViewport = React.forwardRef<CADViewportHandle, CADViewportProps>
             dPlane,
             dOffset,
             Boolean(dragState.drawOnSurface || res.hitSolid),
-            dNormal,
-            aligned.guideSegs
+            dNormal
           );
         }
         return;
       }
 
+      // Live rubber-band preview when completing two-click draw after long-press crosshair
+      if (
+        (tMode === 'draw_line' || tMode === 'draw_rect' || tMode === 'draw_circle' || tMode === 'draw_polygon') &&
+        pendingDrawAnchor &&
+        pendingDrawAnchor.tMode === tMode
+      ) {
+        const a = pendingDrawAnchor;
+        const lockedPlane =
+          tMode === 'draw_line'
+            ? { origin: a.p1_3d, normal: a.surfaceNormal }
+            : { origin: plane2DToWorld(0, 0, a.plane, a.planeOffset), normal: getPlaneNormal(a.plane) };
+        const res = resolveDrawPoint(e.clientX, e.clientY, a.plane, lockedPlane);
+        if (res) {
+          updateSnapIndicator(res.snap, a.surfaceNormal);
+          const p2d = worldToPlane2D(res.snap.point, a.plane);
+          renderDrawPreview(
+            a.p1_2d,
+            p2d,
+            a.p1_3d,
+            res.snap.point,
+            tMode,
+            a.plane,
+            a.planeOffset,
+            a.onSurface || res.hitSolid,
+            a.surfaceNormal
+          );
+        }
+        return;
+      }
+
+      // Smooth 1:1 Direct Move (only snaps or center-aligns when Snap is explicitly ON!)
       if (dragState.mode === 'direct_move' && dragState.nodeId && dragState.objStartPos && dragState.planeStart) {
-        const hit = getWorkPlaneHit(e.clientX, e.clientY, sPlane);
+        const planeNorm = dragState.drawSurfaceNormal ?? getPlaneNormal(sPlane);
+        const hit = getCustomPlaneHit(e.clientX, e.clientY, dragState.planeStart, planeNorm);
         const obj = nodeObjectsRef.current.get(dragState.nodeId);
         if (hit && obj) {
           const delta = hit.clone().sub(dragState.planeStart);
           obj.position.copy(dragState.objStartPos).add(delta);
-          const aligned = applyCenterAlignment(obj, dragState.nodeId);
+          let aligned: string[] = [];
           if (propsRef.current.snapEnabled) {
+            aligned = applyCenterAlignment(obj, dragState.nodeId);
             if (!aligned.includes('X')) obj.position.x = Math.round(obj.position.x * 10) / 10;
             if (!aligned.includes('Y')) obj.position.y = Math.round(obj.position.y * 10) / 10;
             if (!aligned.includes('Z')) obj.position.z = Math.round(obj.position.z * 10) / 10;
+          } else {
+            clearPreview();
           }
+          syncPivotToSelection();
           const actualDelta = obj.position.clone().sub(dragState.objStartPos);
           propsRef.current.onToolHintChange({
             cursorPos: [obj.position.x, obj.position.y, obj.position.z],
@@ -2388,14 +3369,16 @@ export const CADViewport = React.forwardRef<CADViewportHandle, CADViewportProps>
       }
 
       if (dragState.mode === 'push_pull' && dragState.pushNode && dragState.pushNormalLocal) {
-        const dy = (dragState.startY - e.clientY) * 0.012;
-        const snappedDy = propsRef.current.snapEnabled ? Math.round(dy * 20) / 20 : dy;
-        const updated = applyPushPullToNode(dragState.pushNode, dragState.pushNormalLocal, snappedDy);
-        propsRef.current.onUpdateNode(dragState.pushNode.id, () => updated, false);
-        propsRef.current.onToolHintChange({
-          cursorPos: updated.position,
-          liveDelta: `推拉 ${snappedDy >= 0 ? '+' : ''}${formatLength(snappedDy, propsRef.current.unit)}`,
-        });
+        if (dragState.moved) {
+          const dy = (dragState.startY - e.clientY) * 0.012;
+          const snappedDy = propsRef.current.snapEnabled ? Math.round(dy * 20) / 20 : dy;
+          const updated = applyPushPullToNode(dragState.pushNode, dragState.pushNormalLocal, snappedDy);
+          propsRef.current.onUpdateNode(dragState.pushNode.id, () => updated, false);
+          propsRef.current.onToolHintChange({
+            cursorPos: updated.position,
+            liveDelta: `推拉 ${snappedDy >= 0 ? '+' : ''}${formatLength(snappedDy, propsRef.current.unit)}`,
+          });
+        }
         return;
       }
 
@@ -2407,8 +3390,7 @@ export const CADViewport = React.forwardRef<CADViewportHandle, CADViewportProps>
         dragState.offsetNormal &&
         dragState.offsetPts2D
       ) {
-        const hitPt = getWorkPlaneHit(e.clientX, e.clientY, sPlane);
-        void hitPt;
+        if (!dragState.moved) return;
         const onPlane = getWorldPointOnPlane(
           e.clientX,
           e.clientY,
@@ -2438,6 +3420,18 @@ export const CADViewport = React.forwardRef<CADViewportHandle, CADViewportProps>
             Boolean(dragState.offsetIsCircle)
           );
         }
+        return;
+      }
+
+      // Live hover preview for Extend
+      if (tMode === 'extend') {
+        renderExtendPreviewAt(e.clientX, e.clientY);
+        return;
+      }
+
+      // Live hover preview for Endpoint-to-Endpoint Move
+      if (tMode === 'move' && moveSubModeRef.current === 'base_point') {
+        renderBasePointMovePreview(e.clientX, e.clientY);
         return;
       }
 
@@ -2549,30 +3543,17 @@ export const CADViewport = React.forwardRef<CADViewportHandle, CADViewportProps>
             }
           } else if (tMode === 'draw_polyline' && polylineRef.current.length > 0) {
             const last = new THREE.Vector3(...polylineRef.current[polylineRef.current.length - 1]);
-            const isPointSnapped =
-              snap.kind === 'endpoint' || snap.kind === 'center' || snap.kind === 'midpoint';
-            const aligned = applyEndpointAxisAlignment(pt, last, isPointSnapped);
-            const endPt = aligned.point;
             clearPreview();
             const existingWorld = polylineRef.current.map((p) => new THREE.Vector3(...p));
             const fullLine = new THREE.Line(
-              new THREE.BufferGeometry().setFromPoints([...existingWorld, endPt]),
+              new THREE.BufferGeometry().setFromPoints([...existingWorld, pt]),
               new THREE.LineBasicMaterial({ color: '#F59E0B', depthTest: false })
             );
             fullLine.renderOrder = 40;
             previewGroup.add(fullLine);
-            for (const ag of aligned.guideSegs) {
-              const gLine = new THREE.Line(
-                new THREE.BufferGeometry().setFromPoints([ag.a, ag.b]),
-                new THREE.LineDashedMaterial({ color: ag.color, dashSize: 0.06, gapSize: 0.04, depthTest: false })
-              );
-              gLine.computeLineDistances();
-              gLine.renderOrder = 42;
-              previewGroup.add(gLine);
-            }
-            const segDist = last.distanceTo(endPt);
+            const segDist = last.distanceTo(pt);
             propsRef.current.onToolHintChange({
-              cursorPos: [endPt.x, endPt.y, endPt.z],
+              cursorPos: [pt.x, pt.y, pt.z],
               liveDelta: `[${snap.label}] ${formatLength(segDist, propsRef.current.unit)}`,
             });
           } else {
@@ -2590,6 +3571,54 @@ export const CADViewport = React.forwardRef<CADViewportHandle, CADViewportProps>
     };
 
     const handlePointerUp = (e: PointerEvent) => {
+      crosshairCtrl.activePointers.delete(e.pointerId);
+
+      // Release after AutoCAD long-press crosshair commit at the offset aim point!
+      if (crosshairCtrl.active && crosshairCtrl.pointerId === e.pointerId) {
+        const aimX = crosshairCtrl.aimX;
+        const aimY = crosshairCtrl.aimY;
+        hideCrosshair();
+        const tMode = propsRef.current.toolMode;
+        if (tMode === 'draw_line' || tMode === 'draw_rect' || tMode === 'draw_circle' || tMode === 'draw_polygon') {
+          performDrawAimRelease(aimX, aimY);
+        } else if (tMode === 'draw_polyline') {
+          performPolylinePickAt(aimX, aimY);
+        } else if (tMode === 'measure') {
+          performMeasurePickAt(aimX, aimY);
+        } else if (tMode === 'tape_measure') {
+          performTapePickAt(aimX, aimY);
+        } else if (tMode === 'extend') {
+          performExtendAt(aimX, aimY);
+        } else if (tMode === 'move' && moveSubModeRef.current === 'base_point') {
+          performBasePointMovePick(aimX, aimY);
+        } else if (tMode === 'offset') {
+          activateOffsetTarget(aimX, aimY, false);
+        } else if (tMode === 'push_pull') {
+          activatePushPullTarget(aimX, aimY, false);
+        } else if (tMode === 'follow_me') {
+          performFollowMePickAt(aimX, aimY);
+        } else {
+          performSelectionAt(aimX, aimY);
+        }
+        return;
+      }
+
+      cancelCrosshairTimer();
+
+      const tMode = propsRef.current.toolMode;
+
+      // Completing a previously anchored two-click draw with a normal tap
+      if (
+        (tMode === 'draw_line' || tMode === 'draw_rect' || tMode === 'draw_circle' || tMode === 'draw_polygon') &&
+        pendingDrawAnchor &&
+        pendingDrawAnchor.tMode === tMode &&
+        dragState.mode === 'none' &&
+        !dragState.moved
+      ) {
+        performDrawAimRelease(e.clientX, e.clientY);
+        return;
+      }
+
       if (dragState.mode === 'draw_drag' && dragState.drawStart2D && dragState.drawEnd2D && dragState.drawStart3D && dragState.drawEnd3D) {
         orbit.enabled = true;
         clearPreview();
@@ -2597,119 +3626,12 @@ export const CADViewport = React.forwardRef<CADViewportHandle, CADViewportProps>
         const p2 = dragState.drawEnd2D;
         const p1_3d = dragState.drawStart3D;
         const p2_3d = dragState.drawEnd3D;
-        const tMode = propsRef.current.toolMode;
         const dPlane = dragState.drawPlane ?? propsRef.current.sketchPlane;
         const dOffset = dragState.drawPlaneOffset ?? 0;
         const onSurface = Boolean(dragState.drawOnSurface);
         const surfNorm = dragState.drawSurfaceNormal ?? getPlaneNormal(dPlane);
-        const dist3D = p1_3d.distanceTo(p2_3d);
-        const dist2D = Math.hypot(p2[0] - p1[0], p2[1] - p1[1]);
         dragState.mode = 'none';
-
-        const nodePos: [number, number, number] =
-          dPlane === 'XZ'
-            ? [0, dOffset, 0]
-            : dPlane === 'YZ'
-              ? [dOffset, 0, 0]
-              : [0, 0, dOffset];
-
-        if ((tMode === 'draw_line' ? dist3D : dist2D) > 0.02) {
-          if (tMode === 'draw_line') {
-            if (onSurface) {
-              propsRef.current.onAddNode({
-                id: uid('sk'),
-                name: '3D 表面线段',
-                kind: 'sketch',
-                sketchType: 'line',
-                sketchPlane: dPlane,
-                parentId: null,
-                layerId: propsRef.current.activeLayerId,
-                visible: true,
-                locked: false,
-                position: [0, 0, 0],
-                rotation: [0, 0, 0],
-                scale: [1, 1, 1],
-                color: '#22D3EE',
-                roughness: 0.5,
-                metalness: 0.1,
-                sketchPoints3D: [
-                  [p1_3d.x, p1_3d.y, p1_3d.z],
-                  [p2_3d.x, p2_3d.y, p2_3d.z],
-                ],
-                surfaceNormal: [surfNorm.x, surfNorm.y, surfNorm.z],
-                closed: false,
-              });
-            } else {
-              propsRef.current.onAddNode({
-                id: uid('sk'),
-                name: '2D 线段',
-                kind: 'sketch',
-                sketchType: 'line',
-                sketchPlane: dPlane,
-                parentId: null,
-                layerId: propsRef.current.activeLayerId,
-                visible: true,
-                locked: false,
-                position: [0, 0, 0],
-                rotation: [0, 0, 0],
-                scale: [1, 1, 1],
-                color: '#22D3EE',
-                roughness: 0.5,
-                metalness: 0.1,
-                sketchPoints: [p1, p2],
-                closed: false,
-              });
-            }
-          } else if (tMode === 'draw_rect') {
-            propsRef.current.onAddNode({
-              id: uid('sk'),
-              name: onSurface ? '表面矩形草图' : '2D 矩形',
-              kind: 'sketch',
-              sketchType: 'rect',
-              sketchPlane: dPlane,
-              parentId: null,
-              layerId: propsRef.current.activeLayerId,
-              visible: true,
-              locked: false,
-              position: nodePos,
-              rotation: [0, 0, 0],
-              scale: [1, 1, 1],
-              color: '#22D3EE',
-              roughness: 0.5,
-              metalness: 0.1,
-              sketchPoints: [p1, [p2[0], p1[1]], p2, [p1[0], p2[1]]],
-              sketchAngleDeg: 0,
-              closed: true,
-            });
-          } else if (tMode === 'draw_circle' || tMode === 'draw_polygon') {
-            const segs = tMode === 'draw_circle' ? 32 : Math.max(3, propsRef.current.polygonSides);
-            const pts: [number, number][] = [];
-            for (let i = 0; i < segs; i++) {
-              const ang = (i / segs) * Math.PI * 2;
-              pts.push([p1[0] + Math.cos(ang) * dist2D, p1[1] + Math.sin(ang) * dist2D]);
-            }
-            propsRef.current.onAddNode({
-              id: uid('sk'),
-              name: tMode === 'draw_circle' ? (onSurface ? '表面圆面' : '2D 圆面') : `2D ${segs}边形`,
-              kind: 'sketch',
-              sketchType: tMode === 'draw_circle' ? 'circle' : 'polygon',
-              sketchPlane: dPlane,
-              parentId: null,
-              layerId: propsRef.current.activeLayerId,
-              visible: true,
-              locked: false,
-              position: nodePos,
-              rotation: [0, 0, 0],
-              scale: [1, 1, 1],
-              color: '#22D3EE',
-              roughness: 0.5,
-              metalness: 0.1,
-              sketchPoints: pts,
-              sketchAngleDeg: 0,
-              closed: true,
-            });
-          }
-        }
+        commitDrawShape(tMode, p1, p2, p1_3d, p2_3d, dPlane, dOffset, onSurface, surfNorm);
         requestRender();
         return;
       }
@@ -2727,19 +3649,29 @@ export const CADViewport = React.forwardRef<CADViewportHandle, CADViewportProps>
             true
           );
         }
+        syncPivotToSelection();
         propsRef.current.onToolHintChange({ cursorPos: null, liveDelta: null });
         return;
       }
 
       if (dragState.mode === 'push_pull' && dragState.pushNode) {
         orbit.enabled = true;
-        const dy = (dragState.startY - e.clientY) * 0.012;
-        const snappedDy = propsRef.current.snapEnabled ? Math.round(dy * 20) / 20 : dy;
-        const updated = applyPushPullToNode(dragState.pushNode, dragState.pushNormalLocal!, snappedDy);
-        propsRef.current.onUpdateNode(dragState.pushNode.id, () => updated, true);
+        const moved = dragState.moved;
+        const node = dragState.pushNode;
+        const norm = dragState.pushNormalLocal!;
         dragState.mode = 'none';
         dragState.pushNode = undefined;
-        propsRef.current.onToolHintChange({ cursorPos: null, liveDelta: null });
+        if (moved) {
+          const dy = (dragState.startY - e.clientY) * 0.012;
+          const snappedDy = propsRef.current.snapEnabled ? Math.round(dy * 20) / 20 : dy;
+          if (Math.abs(snappedDy) >= 0.002) {
+            const updated = applyPushPullToNode(node, norm, snappedDy);
+            propsRef.current.onUpdateNode(node.id, () => updated, true);
+            pushDraftRef.current.lastDelta = snappedDy;
+            propsRef.current.onActiveDimensionChange?.(null);
+            propsRef.current.onToolHintChange({ cursorPos: null, liveDelta: null });
+          }
+        }
         return;
       }
 
@@ -2763,6 +3695,7 @@ export const CADViewport = React.forwardRef<CADViewportHandle, CADViewportProps>
             if (res.node) {
               propsRef.current.onAddNode(res.node);
               offsetDraftRef.current.lastDistance = dist;
+              propsRef.current.onActiveDimensionChange?.(null);
               propsRef.current.onToast?.(
                 `已生成偏移轮廓 (${dist >= 0 ? '外扩' : '内缩'} ${formatLength(Math.abs(dist), propsRef.current.unit)})`
               );
@@ -2802,6 +3735,7 @@ export const CADViewport = React.forwardRef<CADViewportHandle, CADViewportProps>
                 closed: true,
               });
               offsetDraftRef.current.lastDistance = dist;
+              propsRef.current.onActiveDimensionChange?.(null);
               propsRef.current.onToast?.(
                 `已生成表面偏移轮廓 (${dist >= 0 ? '外扩' : '内缩'} ${formatLength(Math.abs(dist), propsRef.current.unit)})`
               );
@@ -2811,99 +3745,72 @@ export const CADViewport = React.forwardRef<CADViewportHandle, CADViewportProps>
           }
           requestRender();
         } else {
-          // Single tap keeps the preview target active so the user can type an exact distance
+          // Single tap keeps target active & inline numeric input already popped up!
           propsRef.current.onToolHintChange({
             cursorPos: null,
-            liveDelta: '已选偏移目标 · 拖拽或点击右上角输入距离',
+            liveDelta: '已选偏移目标 · 输入数值点击执行或继续拖拽',
           });
         }
         return;
       }
 
+      // Click/Tap dispatch for tools that defer to pointerup
+      if (!dragState.moved && !transform.axis) {
+        if (tMode === 'draw_polyline') {
+          performPolylinePickAt(e.clientX, e.clientY);
+          return;
+        }
+        if (tMode === 'measure') {
+          performMeasurePickAt(e.clientX, e.clientY);
+          return;
+        }
+        if (tMode === 'tape_measure') {
+          performTapePickAt(e.clientX, e.clientY);
+          return;
+        }
+        if (tMode === 'extend') {
+          performExtendAt(e.clientX, e.clientY);
+          return;
+        }
+        if (tMode === 'move' && moveSubModeRef.current === 'base_point') {
+          performBasePointMovePick(e.clientX, e.clientY);
+          return;
+        }
+        if (tMode === 'follow_me') {
+          performFollowMePickAt(e.clientX, e.clientY);
+          return;
+        }
+      }
+
       // Click/Tap Selection (when not dragged & not clicking gizmo)
       if (!dragState.moved && !transform.axis && dragState.mode === 'none') {
-        const tMode = propsRef.current.toolMode;
         if (
           tMode.startsWith('draw_') ||
           tMode === 'measure' ||
           tMode === 'tape_measure' ||
           tMode === 'offset' ||
-          tMode === 'follow_me'
+          tMode === 'follow_me' ||
+          tMode === 'extend'
         )
           return;
+        performSelectionAt(e.clientX, e.clientY);
+      }
+    };
 
-        const hits = getSceneRaycast(e.clientX, e.clientY);
-        if (hits.length === 0) {
-          propsRef.current.onSelect({ nodeId: null, subType: propsRef.current.selectionMode });
-          return;
-        }
-
-        const hit = hits[0];
-        const nodeId = hit.object.userData.nodeId as string;
-        const subMode = propsRef.current.selectionMode;
-        const mesh = hit.object as THREE.Mesh;
-
-        if (subMode === 'face' && mesh.isMesh && typeof hit.faceIndex === 'number') {
-          const faceData = collectCoplanarFaceTriangles(mesh.geometry, hit.faceIndex);
-          propsRef.current.onSelect({
-            nodeId,
-            subType: 'face',
-            faceTriangleIndices: faceData.triangleIndices,
-            faceNormalLocal: [faceData.normal.x, faceData.normal.y, faceData.normal.z],
-            subInfo: {
-              label: `多边形面 (${faceData.triangleIndices.length} 三角面)`,
-              area: faceData.area,
-              normal: [faceData.normal.x, faceData.normal.y, faceData.normal.z],
-              triangleCount: faceData.triangleIndices.length,
-            },
-          });
-        } else if (subMode === 'edge' && mesh.isMesh) {
-          const localHit = mesh.worldToLocal(hit.point.clone());
-          const edgeData = findNearestHardEdge(mesh.geometry, localHit, mesh.matrixWorld);
-          if (edgeData) {
-            propsRef.current.onSelect({
-              nodeId,
-              subType: 'edge',
-              edgeVerticesLocal: [
-                [edgeData.p1Local.x, edgeData.p1Local.y, edgeData.p1Local.z],
-                [edgeData.p2Local.x, edgeData.p2Local.y, edgeData.p2Local.z],
-              ],
-              subInfo: {
-                label: '几何硬边 (Edge)',
-                length: edgeData.lengthWorld,
-              },
-            });
-          } else {
-            propsRef.current.onSelect({ nodeId, subType: 'object' });
-          }
-        } else if (subMode === 'triangle' && mesh.isMesh && typeof hit.faceIndex === 'number') {
-          const tri = extractTriangleDetail(mesh.geometry, hit.faceIndex, mesh.matrixWorld);
-          if (tri) {
-            propsRef.current.onSelect({
-              nodeId,
-              subType: 'triangle',
-              triangleIndex: hit.faceIndex,
-              subInfo: {
-                label: `三角面 #${hit.faceIndex}`,
-                area: tri.area,
-                normal: [tri.normal.x, tri.normal.y, tri.normal.z],
-                vertices: [
-                  [tri.worldVertices[0].x, tri.worldVertices[0].y, tri.worldVertices[0].z],
-                  [tri.worldVertices[1].x, tri.worldVertices[1].y, tri.worldVertices[1].z],
-                  [tri.worldVertices[2].x, tri.worldVertices[2].y, tri.worldVertices[2].z],
-                ],
-              },
-            });
-          }
-        } else {
-          propsRef.current.onSelect({ nodeId, subType: 'object' });
-        }
+    const handlePointerCancel = (e: PointerEvent) => {
+      crosshairCtrl.activePointers.delete(e.pointerId);
+      hideCrosshair();
+      if (dragState.mode === 'draw_drag' || dragState.mode === 'direct_move' || dragState.mode === 'push_pull' || dragState.mode === 'offset_drag') {
+        dragState.mode = 'none';
+        orbit.enabled = true;
+        clearPreview();
       }
     };
 
     canvasEl.addEventListener('pointerdown', handlePointerDown);
     window.addEventListener('pointermove', handlePointerMove);
     window.addEventListener('pointerup', handlePointerUp);
+    window.addEventListener('pointercancel', handlePointerCancel);
 
     const handleContextLost = (ev: Event) => {
       ev.preventDefault();
@@ -2942,9 +3849,11 @@ export const CADViewport = React.forwardRef<CADViewportHandle, CADViewportProps>
       cancelAnimationFrame(frameId);
       clearTimeout(frameId);
       resizeObserver.disconnect();
+      cancelCrosshairTimer();
       canvasEl.removeEventListener('pointerdown', handlePointerDown);
       window.removeEventListener('pointermove', handlePointerMove);
       window.removeEventListener('pointerup', handlePointerUp);
+      window.removeEventListener('pointercancel', handlePointerCancel);
       canvasEl.removeEventListener('webglcontextlost', handleContextLost);
       canvasEl.removeEventListener('webglcontextrestored', handleContextRestored);
       transform.dispose();
@@ -3192,16 +4101,18 @@ export const CADViewport = React.forwardRef<CADViewportHandle, CADViewportProps>
       return false;
     };
 
-    // Attach TransformControls in move / rotate / scale modes
-    if (
-      selObj &&
-      selNode &&
-      !selNode.locked &&
-      isInSceneGraph(selObj) &&
-      (toolMode === 'move' || toolMode === 'rotate' || toolMode === 'scale')
-    ) {
+    // Attach TransformControls to centered pivot proxy in move (gizmo) / rotate / scale modes
+    const pivot = transformPivotRef.current;
+    const showGizmo =
+      Boolean(pivot && selObj && selNode && !selNode.locked && isInSceneGraph(selObj)) &&
+      ((toolMode === 'move' && moveSubMode === 'gizmo') ||
+        toolMode === 'rotate' ||
+        toolMode === 'scale');
+
+    if (showGizmo && pivot && selObj) {
       transform.setMode(toolMode === 'move' ? 'translate' : toolMode);
-      transform.attach(selObj);
+      syncPivotRef.current();
+      transform.attach(pivot);
     } else {
       transform.detach();
     }
@@ -3307,6 +4218,7 @@ export const CADViewport = React.forwardRef<CADViewportHandle, CADViewportProps>
     selection,
     nodes,
     toolMode,
+    moveSubMode,
     layers,
     shadeMode,
     explodeFactor,
@@ -3355,7 +4267,7 @@ export const CADViewport = React.forwardRef<CADViewportHandle, CADViewportProps>
             pushUniquePoint(endpoints, epSeen, worldPts[idx]);
           }
           for (let i = 0; i < worldPts.length - 1; i++) {
-            edges.push({ a: worldPts[i], b: worldPts[i + 1] });
+            edges.push({ a: worldPts[i], b: worldPts[i + 1], nodeId: node.id });
           }
         } else {
           for (let i = 0; i < uniqueCount; i++) {
@@ -3364,7 +4276,7 @@ export const CADViewport = React.forwardRef<CADViewportHandle, CADViewportProps>
           for (let i = 0; i < worldPts.length - 1; i++) {
             const a = worldPts[i];
             const b = worldPts[i + 1];
-            edges.push({ a, b });
+            edges.push({ a, b, nodeId: node.id });
             pushUniquePoint(midpoints, midSeen, a.clone().add(b).multiplyScalar(0.5));
           }
           if ((node.sketchType === 'rect' || node.sketchType === 'polygon' || node.closed) && uniqueCount >= 3) {
@@ -3406,7 +4318,7 @@ export const CADViewport = React.forwardRef<CADViewportHandle, CADViewportProps>
           for (let i = 0; i < ePos.count; i += 2) {
             const a = new THREE.Vector3().fromBufferAttribute(ePos, i).applyMatrix4(mat);
             const b = new THREE.Vector3().fromBufferAttribute(ePos, i + 1).applyMatrix4(mat);
-            edges.push({ a, b });
+            edges.push({ a, b, nodeId: node.id });
             if (!isCurvedPrim && segCount <= 280) {
               pushUniquePoint(endpoints, epSeen, a);
               pushUniquePoint(endpoints, epSeen, b);
@@ -3748,6 +4660,192 @@ export const CADViewport = React.forwardRef<CADViewportHandle, CADViewportProps>
             >
               重选截面
             </button>
+          )}
+        </div>
+      )}
+
+      {/* Move Tool Mode Switcher (Gizmo Translate vs Endpoint-to-Endpoint Align) */}
+      {toolMode === 'move' && selection.nodeId && (
+        <div className="absolute top-24 left-1/2 -translate-x-1/2 z-20 flex items-center gap-1.5 bg-[#161B26] border border-cyan-500/40 rounded-xl p-1.5 shadow-xl">
+          <button
+            type="button"
+            onClick={() => {
+              setMoveSubMode('gizmo');
+              setMoveBasePoint(null);
+              offsetDraftRef.current.clearPreview();
+              requestRenderRef.current();
+            }}
+            className={`min-h-[32px] px-2.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap ${
+              moveSubMode === 'gizmo'
+                ? 'bg-cyan-500 text-slate-950 font-semibold'
+                : 'text-slate-300 hover:bg-white/10'
+            }`}
+          >
+            自由平移
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setMoveSubMode('base_point');
+              setMoveBasePoint(null);
+              offsetDraftRef.current.clearPreview();
+              propsRef.current.onToolHintChange({
+                cursorPos: null,
+                liveDelta: '第 1/2 步：点选（或长按十字光标）物体上的基点/端点',
+              });
+              requestRenderRef.current();
+            }}
+            className={`min-h-[32px] px-2.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap ${
+              moveSubMode === 'base_point'
+                ? 'bg-amber-500 text-slate-950 font-semibold'
+                : 'text-slate-300 hover:bg-white/10'
+            }`}
+          >
+            端点对齐移动
+          </button>
+          {moveSubMode === 'base_point' && (
+            <span className="px-2 text-[11px] text-amber-300 whitespace-nowrap">
+              {moveBasePoint ? '2/2 点选目标端点' : '1/2 点选移动基点'}
+            </span>
+          )}
+          {moveSubMode === 'base_point' && moveBasePoint && (
+            <button
+              type="button"
+              onClick={() => {
+                setMoveBasePoint(null);
+                offsetDraftRef.current.clearPreview();
+                requestRenderRef.current();
+              }}
+              className="min-h-[30px] px-2 rounded-lg bg-slate-800 text-slate-200 text-[11px] hover:bg-slate-700 whitespace-nowrap"
+            >
+              重选基点
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* Extend Tool Status Banner */}
+      {toolMode === 'extend' && (
+        <div className="absolute top-24 left-1/2 -translate-x-1/2 z-20 flex items-center gap-1.5 bg-[#161B26] border border-cyan-500/45 rounded-xl p-1.5 shadow-xl">
+          <button
+            type="button"
+            onClick={() => {
+              setExtendPickBoundary(false);
+              setExtendBoundaryId(null);
+              offsetDraftRef.current.clearPreview();
+              propsRef.current.onToolHintChange({
+                cursorPos: null,
+                liveDelta: '自动延伸：点选或长按十字光标瞄准线段端头',
+              });
+            }}
+            className={`min-h-[32px] px-2.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap ${
+              !extendPickBoundary
+                ? 'bg-cyan-500 text-slate-950 font-semibold'
+                : 'text-slate-300 hover:bg-white/10'
+            }`}
+          >
+            自动最近边界
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setExtendPickBoundary(true);
+              setExtendBoundaryId(null);
+              offsetDraftRef.current.clearPreview();
+              propsRef.current.onToolHintChange({
+                cursorPos: null,
+                liveDelta: '请先点选一条边界线/草图',
+              });
+            }}
+            className={`min-h-[32px] px-2.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap ${
+              extendPickBoundary
+                ? 'bg-amber-500 text-slate-950 font-semibold'
+                : 'text-slate-300 hover:bg-white/10'
+            }`}
+          >
+            指定边界线
+          </button>
+          {extendPickBoundary && extendBoundaryId && (
+            <button
+              type="button"
+              onClick={() => setExtendBoundaryId(null)}
+              className="min-h-[30px] px-2 rounded-lg bg-slate-800 text-slate-200 text-[11px] hover:bg-slate-700 whitespace-nowrap"
+            >
+              重选边界
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* AutoCAD-style Long-Press Crosshair Cursor (offset above finger touch position) */}
+      {crosshair.active && (
+        <div className="pointer-events-none absolute inset-0 z-30 overflow-hidden">
+          {/* Subtle connecting stem & finger anchor ring */}
+          <svg className="absolute inset-0 w-full h-full">
+            <line
+              x1={crosshair.fingerX}
+              y1={crosshair.fingerY - 10}
+              x2={crosshair.aimX}
+              y2={crosshair.aimY + 76}
+              stroke="rgba(34, 211, 238, 0.35)"
+              strokeWidth={1}
+              strokeDasharray="3 3"
+            />
+            <circle
+              cx={crosshair.fingerX}
+              cy={crosshair.fingerY}
+              r={10}
+              fill="rgba(34, 211, 238, 0.08)"
+              stroke="rgba(34, 211, 238, 0.45)"
+              strokeWidth={1}
+            />
+            {/* Contrast halo behind orthogonal hairline arms */}
+            <g transform={`translate(${crosshair.aimX}, ${crosshair.aimY})`}>
+              <line x1={-78} y1={0} x2={-6} y2={0} stroke="rgba(11,14,20,0.85)" strokeWidth={3} />
+              <line x1={6} y1={0} x2={78} y2={0} stroke="rgba(11,14,20,0.85)" strokeWidth={3} />
+              <line x1={0} y1={-78} x2={0} y2={-6} stroke="rgba(11,14,20,0.85)" strokeWidth={3} />
+              <line x1={0} y1={6} x2={0} y2={78} stroke="rgba(11,14,20,0.85)" strokeWidth={3} />
+              {/* Crisp AutoCAD orthogonal crosshair arms */}
+              <line x1={-78} y1={0} x2={-6} y2={0} stroke="#F8FAFC" strokeWidth={1.25} />
+              <line x1={6} y1={0} x2={78} y2={0} stroke="#F8FAFC" strokeWidth={1.25} />
+              <line x1={0} y1={-78} x2={0} y2={-6} stroke="#F8FAFC" strokeWidth={1.25} />
+              <line x1={0} y1={6} x2={0} y2={78} stroke="#F8FAFC" strokeWidth={1.25} />
+              {/* Central square AutoCAD pickbox */}
+              <rect
+                x={-6}
+                y={-6}
+                width={12}
+                height={12}
+                fill="rgba(6, 182, 212, 0.08)"
+                stroke="rgba(11,14,20,0.9)"
+                strokeWidth={2.5}
+              />
+              <rect
+                x={-6}
+                y={-6}
+                width={12}
+                height={12}
+                fill="none"
+                stroke={crosshair.snapColor}
+                strokeWidth={1.3}
+              />
+              <circle cx={0} cy={0} r={1.5} fill={crosshair.snapColor} />
+            </g>
+          </svg>
+          {(crosshair.snapLabel || crosshair.modeLabel) && (
+            <div
+              style={{
+                left: Math.min(crosshair.aimX + 14, (mountRef.current?.clientWidth ?? 400) - 96),
+                top: Math.max(8, crosshair.aimY - 30),
+              }}
+              className="absolute rounded bg-[#0F172A]/95 border border-white/20 px-1.5 py-0.5 text-[10px] font-mono-tabular whitespace-nowrap shadow-lg"
+            >
+              {crosshair.snapLabel ? (
+                <span style={{ color: crosshair.snapColor }}>{crosshair.snapLabel}</span>
+              ) : (
+                <span className="text-slate-300">{crosshair.modeLabel}</span>
+              )}
+            </div>
           )}
         </div>
       )}

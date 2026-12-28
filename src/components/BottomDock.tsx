@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import {
+  ArrowRightToLine,
   ArrowUpDown,
   Box,
   Check,
@@ -121,10 +122,31 @@ export const BottomDock: React.FC<BottomDockProps> = ({
     return unit === 'mm' ? String(Math.round(v)) : unit === 'cm' ? v.toFixed(1) : v.toFixed(3);
   };
 
+  const autoOpenedKeyRef = React.useRef<string | null>(null);
+
   // Sync draft fields whenever activeDimSpec changes while editor is closed, or when target node changes
   useEffect(() => {
     if (!activeDimSpec) {
       setDimEditorOpen(false);
+      autoOpenedKeyRef.current = null;
+      return;
+    }
+    const isAutoInput =
+      activeDimSpec.targetType === 'offset' || activeDimSpec.targetType === 'push_pull';
+    const key = `${activeDimSpec.targetType}:${activeDimSpec.nodeId ?? ''}:${activeDimSpec.summary}`;
+    if (isAutoInput && autoOpenedKeyRef.current !== key) {
+      autoOpenedKeyRef.current = key;
+      setWDraft(fmtDraft(activeDimSpec.widthMeters));
+      setHDraft(fmtDraft(activeDimSpec.heightMeters));
+      setLenDraft(fmtDraft(activeDimSpec.lengthMeters));
+      setRadDraft(fmtDraft(activeDimSpec.radiusMeters));
+      setAngDraft(
+        typeof activeDimSpec.angleDeg === 'number' ? String(activeDimSpec.angleDeg) : '0'
+      );
+      setSidesDraft(
+        typeof activeDimSpec.sides === 'number' ? String(activeDimSpec.sides) : '6'
+      );
+      setDimEditorOpen(true);
       return;
     }
     if (!dimEditorOpen) {
@@ -168,11 +190,12 @@ export const BottomDock: React.FC<BottomDockProps> = ({
     const angNum = parseFloat(angDraft);
     const sidesNum = parseInt(sidesDraft, 10);
 
+    const isSignedTarget =
+      activeDimSpec.targetType === 'offset' || activeDimSpec.targetType === 'push_pull';
     onApplyDimension({
       widthMeters: parseLen(wDraft),
       heightMeters: parseLen(hDraft),
-      lengthMeters:
-        activeDimSpec.targetType === 'offset' ? parseSignedLen(lenDraft) : parseLen(lenDraft),
+      lengthMeters: isSignedTarget ? parseSignedLen(lenDraft) : parseLen(lenDraft),
       radiusMeters: parseLen(radDraft),
       angleDeg: Number.isNaN(angNum) ? undefined : angNum,
       sides: Number.isNaN(sidesNum) ? undefined : sidesNum,
@@ -248,7 +271,11 @@ export const BottomDock: React.FC<BottomDockProps> = ({
                 )}
                 <span className="inline-flex items-center gap-1 rounded bg-cyan-500/15 border border-cyan-500/40 px-1.5 py-0.5 text-[10px] text-cyan-300">
                   <Pencil className="w-2.5 h-2.5" />
-                  <span>改尺寸/角度</span>
+                  <span>
+                    {activeDimSpec.targetType === 'offset' || activeDimSpec.targetType === 'push_pull'
+                      ? '输入数值执行'
+                      : '改尺寸/角度'}
+                  </span>
                 </span>
               </button>
             ) : (
@@ -329,6 +356,7 @@ export const BottomDock: React.FC<BottomDockProps> = ({
 
                 {(activeDimSpec.targetType === 'guide' ||
                   activeDimSpec.targetType === 'offset' ||
+                  activeDimSpec.targetType === 'push_pull' ||
                   activeDimSpec.sketchType === 'line' ||
                   activeDimSpec.sketchType === 'line3d' ||
                   activeDimSpec.sketchType === 'polyline') && (
@@ -336,14 +364,21 @@ export const BottomDock: React.FC<BottomDockProps> = ({
                     <span className="text-[10px] text-slate-400">
                       {activeDimSpec.targetType === 'offset'
                         ? `偏移 (+外/-内, ${unit})`
-                        : activeDimSpec.targetType === 'guide'
-                          ? `偏移/距离 (${unit})`
-                          : `长度 (${unit})`}
+                        : activeDimSpec.targetType === 'push_pull'
+                          ? `推拉 (+拉出/-压入, ${unit})`
+                          : activeDimSpec.targetType === 'guide'
+                            ? `偏移/距离 (${unit})`
+                            : `长度 (${unit})`}
                     </span>
                     <input
                       type="number"
                       step="any"
-                      min={activeDimSpec.targetType === 'offset' ? undefined : '0.001'}
+                      min={
+                        activeDimSpec.targetType === 'offset' ||
+                        activeDimSpec.targetType === 'push_pull'
+                          ? undefined
+                          : '0.001'
+                      }
                       autoFocus
                       value={lenDraft}
                       onChange={(e) => setLenDraft(e.target.value)}
@@ -352,18 +387,20 @@ export const BottomDock: React.FC<BottomDockProps> = ({
                   </label>
                 )}
 
-                {activeDimSpec.targetType !== 'guide' && activeDimSpec.targetType !== 'offset' && (
-                  <label className="flex flex-col gap-0.5">
-                    <span className="text-[10px] text-slate-400">角度 (°)</span>
-                    <input
-                      type="number"
-                      step="1"
-                      value={angDraft}
-                      onChange={(e) => setAngDraft(e.target.value)}
-                      className="w-16 min-h-[36px] rounded-lg bg-[#0B0E14] border border-white/15 px-2 text-xs font-mono-tabular text-amber-300 focus:outline-none focus:border-amber-400"
-                    />
-                  </label>
-                )}
+                {activeDimSpec.targetType !== 'guide' &&
+                  activeDimSpec.targetType !== 'offset' &&
+                  activeDimSpec.targetType !== 'push_pull' && (
+                    <label className="flex flex-col gap-0.5">
+                      <span className="text-[10px] text-slate-400">角度 (°)</span>
+                      <input
+                        type="number"
+                        step="1"
+                        value={angDraft}
+                        onChange={(e) => setAngDraft(e.target.value)}
+                        className="w-16 min-h-[36px] rounded-lg bg-[#0B0E14] border border-white/15 px-2 text-xs font-mono-tabular text-amber-300 focus:outline-none focus:border-amber-400"
+                      />
+                    </label>
+                  )}
 
                 <div className="flex items-center gap-1">
                   <button
@@ -371,7 +408,13 @@ export const BottomDock: React.FC<BottomDockProps> = ({
                     className="min-h-[36px] px-3 rounded-lg bg-cyan-500 text-slate-950 text-xs font-semibold hover:bg-cyan-400 flex items-center gap-1"
                   >
                     <Check className="w-3.5 h-3.5" />
-                    <span>应用</span>
+                    <span>
+                      {activeDimSpec.targetType === 'offset'
+                        ? '执行偏移'
+                        : activeDimSpec.targetType === 'push_pull'
+                          ? '执行推拉'
+                          : '应用'}
+                    </span>
                   </button>
                   <button
                     type="button"
@@ -410,7 +453,12 @@ export const BottomDock: React.FC<BottomDockProps> = ({
                   type="button"
                   onClick={() => {
                     onChangeSelectionMode(m.id);
-                    if (toolMode.startsWith('draw_') || toolMode === 'measure' || toolMode === 'tape_measure') {
+                    if (
+                      toolMode.startsWith('draw_') ||
+                      toolMode === 'measure' ||
+                      toolMode === 'tape_measure' ||
+                      toolMode === 'extend'
+                    ) {
                       onChangeTool('select');
                     }
                   }}
@@ -578,6 +626,12 @@ export const BottomDock: React.FC<BottomDockProps> = ({
                   onClick={() => onChangeTool('follow_me')}
                 />
                 <ToolBtn
+                  active={toolMode === 'extend'}
+                  icon={ArrowRightToLine}
+                  label="延伸"
+                  onClick={() => onChangeTool('extend')}
+                />
+                <ToolBtn
                   active={toolMode === 'measure'}
                   icon={Ruler}
                   label="测距"
@@ -671,6 +725,12 @@ export const BottomDock: React.FC<BottomDockProps> = ({
                   icon={Route}
                   label="路径跟随"
                   onClick={() => onChangeTool('follow_me')}
+                />
+                <ToolBtn
+                  active={toolMode === 'extend'}
+                  icon={ArrowRightToLine}
+                  label="延伸"
+                  onClick={() => onChangeTool('extend')}
                 />
                 <ToolBtn
                   active={toolMode === 'measure'}

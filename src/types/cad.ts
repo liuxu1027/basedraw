@@ -16,7 +16,8 @@ export type ToolMode =
   | 'measure'
   | 'tape_measure'
   | 'offset'
-  | 'follow_me';
+  | 'follow_me'
+  | 'extend';
 
 export type ShadeMode = 'solid_edges' | 'solid' | 'wireframe' | 'xray';
 
@@ -129,7 +130,7 @@ export interface GuideLineRecord {
 }
 
 export interface ActiveDimensionSpec {
-  targetType: 'sketch' | 'guide' | 'polyline_next' | 'offset';
+  targetType: 'sketch' | 'guide' | 'polyline_next' | 'offset' | 'push_pull';
   nodeId?: string;
   guideId?: string;
   sketchType?: 'line' | 'polyline' | 'rect' | 'circle' | 'polygon' | 'line3d';
