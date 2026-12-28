@@ -1,0 +1,6 @@
+{
+  "name": "VectorForge CAD",
+  "description": "触摸优先 2D/3D 智能工程建模与实时渲染 PWA，支持 AI 提示词生成可拆分部件、边面多边形编辑、测量与多格式导出。",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

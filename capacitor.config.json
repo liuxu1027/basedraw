@@ -1,0 +1,12 @@
+{
+  "appId": "com.vectorforge.cad",
+  "appName": "VectorForge CAD",
+  "webDir": "dist",
+  "server": {
+    "androidScheme": "https"
+  },
+  "android": {
+    "backgroundColor": "#0B0E14",
+    "allowMixedContent": false
+  }
+}

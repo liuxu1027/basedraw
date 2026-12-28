@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <rect width="512" height="512" rx="96" fill="#0B0E14"/>
+  <g stroke="#1E293B" stroke-width="2">
+    <line x1="96" y1="128" x2="416" y2="128"/>
+    <line x1="96" y1="256" x2="416" y2="256"/>
+    <line x1="96" y1="384" x2="416" y2="384"/>
+    <line x1="128" y1="96" x2="128" y2="416"/>
+    <line x1="256" y1="96" x2="256" y2="416"/>
+    <line x1="384" y1="96" x2="384" y2="416"/>
+  </g>
+  <polygon points="256,104 388,180 256,256 124,180" fill="#06B6D4" fill-opacity="0.22" stroke="#06B6D4" stroke-width="10" stroke-linejoin="round"/>
+  <polygon points="124,180 256,256 256,408 124,332" fill="#0891B2" fill-opacity="0.32" stroke="#06B6D4" stroke-width="10" stroke-linejoin="round"/>
+  <polygon points="388,180 388,332 256,408 256,256" fill="#0E7490" fill-opacity="0.48" stroke="#22D3EE" stroke-width="10" stroke-linejoin="round"/>
+  <line x1="256" y1="256" x2="256" y2="104" stroke="#F59E0B" stroke-width="8" stroke-linecap="round"/>
+  <circle cx="256" cy="256" r="14" fill="#F59E0B"/>
+  <circle cx="256" cy="104" r="10" fill="#22D3EE"/>
+  <circle cx="388" cy="180" r="10" fill="#22D3EE"/>
+  <circle cx="124" cy="180" r="10" fill="#22D3EE"/>
+</svg>
