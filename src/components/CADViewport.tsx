@@ -1003,6 +1003,9 @@ export const CADViewport = React.forwardRef<CADViewportHandle, CADViewportProps>
     orbit.target.set(0, 0.5, 0);
     orbit.minDistance = 0.4;
     orbit.maxDistance = 45;
+    orbit.minZoom = 0.1;
+    orbit.maxZoom = 20;
+    orbit.screenSpacePanning = true;
     orbit.touches = {
       ONE: THREE.TOUCH.ROTATE,
       TWO: THREE.TOUCH.DOLLY_PAN,
@@ -2023,6 +2026,50 @@ export const CADViewport = React.forwardRef<CADViewportHandle, CADViewportProps>
       aimX: 0,
       aimY: 0,
       wasOrbitEnabled: true,
+    };
+
+    // Deterministic two-finger touch navigation (pinch = zoom canvas, 2-finger drag = pan canvas)
+    // Works reliably across ALL drawing/edit tools and both Perspective & Orthographic cameras.
+    const touchNav = {
+      points: new Map<number, { x: number; y: number }>(),
+      active: false,
+      suppressUntilAllUp: false,
+      prevDist: 0,
+      prevMidX: 0,
+      prevMidY: 0,
+    };
+    const _panRight = new THREE.Vector3();
+    const _panUp = new THREE.Vector3();
+    const _panDelta = new THREE.Vector3();
+    const _camOffset = new THREE.Vector3();
+
+    const beginTwoFingerNav = () => {
+      const pts = Array.from(touchNav.points.values());
+      if (pts.length < 2) return;
+      hideCrosshair();
+      if (
+        dragState.mode === 'draw_drag' ||
+        dragState.mode === 'direct_move' ||
+        dragState.mode === 'push_pull' ||
+        dragState.mode === 'offset_drag'
+      ) {
+        dragState.mode = 'none';
+        clearPreview();
+      }
+      if (!touchNav.active) {
+        // Flush any residual single-finger damping momentum before two-finger zoom/pan
+        const prevDamping = orbit.enableDamping;
+        orbit.enableDamping = false;
+        orbit.update();
+        orbit.enableDamping = prevDamping;
+      }
+      touchNav.active = true;
+      touchNav.suppressUntilAllUp = true;
+      orbit.enabled = false;
+      const [p1, p2] = pts;
+      touchNav.prevDist = Math.hypot(p2.x - p1.x, p2.y - p1.y);
+      touchNav.prevMidX = (p1.x + p2.x) * 0.5;
+      touchNav.prevMidY = (p1.y + p2.y) * 0.5;
     };
 
     const computeAimCoords = (clientX: number, clientY: number) => {
@@ -3115,11 +3162,14 @@ export const CADViewport = React.forwardRef<CADViewportHandle, CADViewportProps>
 
     const handlePointerDown = (e: PointerEvent) => {
       crosshairCtrl.activePointers.add(e.pointerId);
-      if (crosshairCtrl.activePointers.size > 1) {
-        // Multi-touch pinch/zoom cancels long-press crosshair immediately
-        hideCrosshair();
-        dragState.mode = 'none';
-        orbit.enabled = true;
+      if (e.pointerType === 'touch') {
+        touchNav.points.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      }
+      if (touchNav.points.size >= 2 || crosshairCtrl.activePointers.size > 1) {
+        beginTwoFingerNav();
+        return;
+      }
+      if (touchNav.suppressUntilAllUp) {
         return;
       }
 
@@ -3256,6 +3306,74 @@ export const CADViewport = React.forwardRef<CADViewportHandle, CADViewportProps>
     };
 
     const handlePointerMove = (e: PointerEvent) => {
+      if (e.pointerType === 'touch' && touchNav.points.has(e.pointerId)) {
+        touchNav.points.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      }
+      if (touchNav.active && touchNav.points.size >= 2) {
+        const [p1, p2] = Array.from(touchNav.points.values());
+        const currDist = Math.hypot(p2.x - p1.x, p2.y - p1.y);
+        const currMidX = (p1.x + p2.x) * 0.5;
+        const currMidY = (p1.y + p2.y) * 0.5;
+        const cam = activeCamRef.current;
+        if (!cam) return;
+        const h = Math.max(1, canvasEl.clientHeight);
+
+        // Two-finger pan in screen space (1:1 with finger midpoint motion)
+        const dx = currMidX - touchNav.prevMidX;
+        const dy = currMidY - touchNav.prevMidY;
+        if (Math.abs(dx) > 0.01 || Math.abs(dy) > 0.01) {
+          let unitsPerPx = 0.01;
+          if ((cam as THREE.PerspectiveCamera).isPerspectiveCamera) {
+            const pCam = cam as THREE.PerspectiveCamera;
+            const dist = pCam.position.distanceTo(orbit.target);
+            const targetH = 2 * dist * Math.tan(THREE.MathUtils.degToRad(pCam.fov * 0.5));
+            unitsPerPx = targetH / h;
+          } else {
+            const oCam = cam as THREE.OrthographicCamera;
+            unitsPerPx = (oCam.top - oCam.bottom) / oCam.zoom / h;
+          }
+          cam.updateMatrix();
+          _panRight.setFromMatrixColumn(cam.matrix, 0);
+          _panUp.setFromMatrixColumn(cam.matrix, 1);
+          _panDelta
+            .copy(_panRight)
+            .multiplyScalar(-dx * unitsPerPx)
+            .addScaledVector(_panUp, dy * unitsPerPx);
+          cam.position.add(_panDelta);
+          orbit.target.add(_panDelta);
+        }
+
+        // Two-finger pinch zoom (spread = zoom in, pinch = zoom out)
+        if (touchNav.prevDist > 8 && currDist > 8) {
+          const ratio = touchNav.prevDist / currDist;
+          if ((cam as THREE.PerspectiveCamera).isPerspectiveCamera) {
+            _camOffset.subVectors(cam.position, orbit.target);
+            const nextLen = THREE.MathUtils.clamp(
+              _camOffset.length() * ratio,
+              orbit.minDistance,
+              orbit.maxDistance
+            );
+            if (_camOffset.lengthSq() > 1e-10) {
+              _camOffset.setLength(nextLen);
+              cam.position.copy(orbit.target).add(_camOffset);
+            }
+          } else {
+            const oCam = cam as THREE.OrthographicCamera;
+            oCam.zoom = THREE.MathUtils.clamp(oCam.zoom * (currDist / touchNav.prevDist), 0.1, 20);
+            oCam.updateProjectionMatrix();
+          }
+        }
+
+        touchNav.prevDist = currDist;
+        touchNav.prevMidX = currMidX;
+        touchNav.prevMidY = currMidY;
+        requestRender();
+        return;
+      }
+      if (touchNav.suppressUntilAllUp) {
+        return;
+      }
+
       const distMoved = Math.hypot(e.clientX - dragState.startX, e.clientY - dragState.startY);
       if (distMoved > 4) dragState.moved = true;
 
@@ -3572,6 +3690,23 @@ export const CADViewport = React.forwardRef<CADViewportHandle, CADViewportProps>
 
     const handlePointerUp = (e: PointerEvent) => {
       crosshairCtrl.activePointers.delete(e.pointerId);
+      if (e.pointerType === 'touch') {
+        touchNav.points.delete(e.pointerId);
+      }
+      if (touchNav.suppressUntilAllUp) {
+        if (touchNav.points.size < 2) {
+          touchNav.active = false;
+        }
+        if (touchNav.points.size === 0) {
+          touchNav.suppressUntilAllUp = false;
+          orbit.enabled = true;
+          const prevDamping = orbit.enableDamping;
+          orbit.enableDamping = false;
+          orbit.update();
+          orbit.enableDamping = prevDamping;
+        }
+        return;
+      }
 
       // Release after AutoCAD long-press crosshair commit at the offset aim point!
       if (crosshairCtrl.active && crosshairCtrl.pointerId === e.pointerId) {
@@ -3799,6 +3934,16 @@ export const CADViewport = React.forwardRef<CADViewportHandle, CADViewportProps>
 
     const handlePointerCancel = (e: PointerEvent) => {
       crosshairCtrl.activePointers.delete(e.pointerId);
+      if (e.pointerType === 'touch') {
+        touchNav.points.delete(e.pointerId);
+      }
+      if (touchNav.suppressUntilAllUp) {
+        if (touchNav.points.size < 2) touchNav.active = false;
+        if (touchNav.points.size === 0) {
+          touchNav.suppressUntilAllUp = false;
+          orbit.enabled = true;
+        }
+      }
       hideCrosshair();
       if (dragState.mode === 'draw_drag' || dragState.mode === 'direct_move' || dragState.mode === 'push_pull' || dragState.mode === 'offset_drag') {
         dragState.mode = 'none';
@@ -4604,8 +4749,8 @@ export const CADViewport = React.forwardRef<CADViewportHandle, CADViewportProps>
 
       {/* Polyline Action Controls while drawing multi-segment 2D/3D path */}
       {toolMode === 'draw_polyline' && polylinePoints.length > 0 && (
-        <div className="absolute top-24 left-1/2 -translate-x-1/2 z-20 flex items-center gap-2 bg-[#161B26] border border-white/15 rounded-xl px-3 py-2 shadow-xl">
-          <span className="text-xs text-slate-300 font-mono-tabular whitespace-nowrap">
+        <div className="absolute bottom-[126px] left-1/2 -translate-x-1/2 z-20 max-w-[94vw] overflow-x-auto no-scrollbar flex items-center gap-1.5 bg-[#161B26] border border-white/15 rounded-xl px-2.5 py-1.5 shadow-xl">
+          <span className="text-xs text-slate-300 font-mono-tabular whitespace-nowrap shrink-0">
             已定 {polylinePoints.length} 点{polylineIs3D ? ' (3D表面)' : ''}
           </span>
           <button
@@ -4641,7 +4786,7 @@ export const CADViewport = React.forwardRef<CADViewportHandle, CADViewportProps>
 
       {/* Follow Me Step Status Banner */}
       {toolMode === 'follow_me' && (
-        <div className="absolute top-24 left-1/2 -translate-x-1/2 z-20 flex items-center gap-2 bg-[#161B26] border border-amber-500/45 rounded-xl px-3 py-2 shadow-xl">
+        <div className="absolute bottom-[126px] left-1/2 -translate-x-1/2 z-20 max-w-[94vw] overflow-x-auto no-scrollbar flex items-center gap-2 bg-[#161B26] border border-amber-500/45 rounded-xl px-3 py-1.5 shadow-xl">
           <span className="text-xs text-amber-300 font-medium whitespace-nowrap">
             {followProfileId
               ? `第 2/2 步：已选截面「${nodes.find((n) => n.id === followProfileId)?.name ?? '草图'}」· 点选路径草图`
@@ -4666,7 +4811,7 @@ export const CADViewport = React.forwardRef<CADViewportHandle, CADViewportProps>
 
       {/* Move Tool Mode Switcher (Gizmo Translate vs Endpoint-to-Endpoint Align) */}
       {toolMode === 'move' && selection.nodeId && (
-        <div className="absolute top-24 left-1/2 -translate-x-1/2 z-20 flex items-center gap-1.5 bg-[#161B26] border border-cyan-500/40 rounded-xl p-1.5 shadow-xl">
+        <div className="absolute bottom-[126px] left-1/2 -translate-x-1/2 z-20 max-w-[94vw] overflow-x-auto no-scrollbar flex items-center gap-1.5 bg-[#161B26] border border-cyan-500/40 rounded-xl p-1.5 shadow-xl">
           <button
             type="button"
             onClick={() => {
@@ -4726,7 +4871,7 @@ export const CADViewport = React.forwardRef<CADViewportHandle, CADViewportProps>
 
       {/* Extend Tool Status Banner */}
       {toolMode === 'extend' && (
-        <div className="absolute top-24 left-1/2 -translate-x-1/2 z-20 flex items-center gap-1.5 bg-[#161B26] border border-cyan-500/45 rounded-xl p-1.5 shadow-xl">
+        <div className="absolute bottom-[126px] left-1/2 -translate-x-1/2 z-20 max-w-[94vw] overflow-x-auto no-scrollbar flex items-center gap-1.5 bg-[#161B26] border border-cyan-500/45 rounded-xl p-1.5 shadow-xl">
           <button
             type="button"
             onClick={() => {

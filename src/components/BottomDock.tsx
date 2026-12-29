@@ -244,8 +244,8 @@ export const BottomDock: React.FC<BottomDockProps> = ({
               )}
             </>
           ) : (
-            <span className="text-slate-400 whitespace-nowrap">
-              {liveDelta || '点选部件编辑 · 单指旋转 / 双指缩放 · 底部切换2D/3D工具'}
+            <span className="text-slate-400 truncate max-w-[90vw]">
+              {liveDelta || '点选部件编辑 · 单指旋转 / 双指缩放与平移 · 底部切换2D/3D工具'}
             </span>
           )}
         </div>
@@ -257,7 +257,7 @@ export const BottomDock: React.FC<BottomDockProps> = ({
                 type="button"
                 onClick={openDimEditor}
                 title="点击输入精确尺寸与角度"
-                className={`pointer-events-auto rounded-lg bg-[#141923] border px-2.5 py-1.5 text-[11px] font-mono-tabular text-slate-200 shadow-lg flex items-center gap-2 transition-colors ${
+                className={`pointer-events-auto rounded-lg bg-[#141923] border px-2.5 py-1.5 text-[11px] font-mono-tabular text-slate-200 shadow-lg flex flex-wrap items-center justify-end gap-x-2 gap-y-1 max-w-[94vw] transition-colors ${
                   dimEditorOpen
                     ? 'border-cyan-400 ring-1 ring-cyan-400/40'
                     : 'border-amber-500/45 hover:border-cyan-400'

@@ -24,6 +24,7 @@ import {
 import {
   applySketchDimensionEdit,
   convertAIResponseToNodes,
+  createBlankProject,
   createStarterProject,
   getSketchDimensionSpec,
   uid,
@@ -57,9 +58,10 @@ const MAX_HISTORY = 40;
 export default function App() {
   const viewportRef = useRef<CADViewportHandle>(null);
 
-  const [project, setProject] = useState<CADProject>(() => createStarterProject());
+  const [project, setProject] = useState<CADProject>(() => createBlankProject());
   const [projectsList, setProjectsList] = useState<CADProject[]>([]);
-  const [activeLayerId, setActiveLayerId] = useState<string>('layer_struct');
+  const [activeLayerId, setActiveLayerId] = useState<string>('layer_default');
+  const hydratedRef = useRef<boolean>(false);
   const [historyPast, setHistoryPast] = useState<CADProject[]>([]);
   const [historyFuture, setHistoryFuture] = useState<CADProject[]>([]);
 
@@ -104,24 +106,23 @@ export default function App() {
     return () => clearTimeout(t);
   }, [toast]);
 
-  // Load saved project from IndexedDB on mount
+  // Load last user project from IndexedDB on mount (never preload the starter preset model)
   useEffect(() => {
     let cancelled = false;
     (async () => {
       try {
         const lastId = await getLastProjectId();
         const loaded = lastId ? await loadProjectFromDB(lastId) : null;
-        if (!cancelled && loaded) {
+        if (!cancelled && loaded && loaded.id !== 'proj_starter_default') {
           setProject(loaded);
           if (loaded.layers[0]) setActiveLayerId(loaded.layers[0].id);
-        } else if (!cancelled) {
-          const starter = createStarterProject();
-          await saveProjectToDB(starter);
         }
         const all = await listProjectsFromDB();
         if (!cancelled) setProjectsList(all);
       } catch {
-        // IndexedDB unavailable in private sandbox; continue with in-memory project
+        // IndexedDB unavailable in private sandbox; continue with in-memory blank canvas
+      } finally {
+        if (!cancelled) hydratedRef.current = true;
       }
     })();
     return () => {
@@ -129,8 +130,16 @@ export default function App() {
     };
   }, []);
 
-  // Debounced auto-save to IndexedDB
+  // Debounced auto-save to IndexedDB (skip empty initial overwrite before hydration completes)
   useEffect(() => {
+    if (!hydratedRef.current) return;
+    if (
+      project.nodes.length === 0 &&
+      project.measurements.length === 0 &&
+      (project.guides?.length ?? 0) === 0
+    ) {
+      return;
+    }
     const timer = setTimeout(() => {
       saveProjectToDB(project)
         .then(() => listProjectsFromDB())
@@ -1125,7 +1134,7 @@ export default function App() {
       />
 
       {toast && (
-        <div className="fixed top-24 left-1/2 -translate-x-1/2 z-50 rounded-xl bg-[#161B26] border border-cyan-500/40 px-4 py-2 text-xs font-medium text-cyan-200 shadow-2xl whitespace-nowrap">
+        <div className="fixed bottom-[176px] left-1/2 -translate-x-1/2 z-50 rounded-xl bg-[#161B26] border border-cyan-500/40 px-4 py-2 text-xs font-medium text-cyan-200 shadow-2xl whitespace-nowrap max-w-[92vw] truncate">
           {toast}
         </div>
       )}

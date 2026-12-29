@@ -1092,6 +1092,22 @@ export function convertAIResponseToNodes(aiData: AICadResponse, activeLayerId: s
 }
 
 /**
+ * Creates a clean empty CAD project with a single default layer and no preloaded geometry.
+ */
+export function createBlankProject(unit: UnitSystem = 'mm'): CADProject {
+  return {
+    id: uid('proj'),
+    name: '未命名 2D/3D 工程',
+    updatedAt: Date.now(),
+    unit,
+    layers: [{ id: 'layer_default', name: '01 默认图层', color: '#38BDF8', visible: true, locked: false }],
+    nodes: [],
+    measurements: [],
+    guides: [],
+  };
+}
+
+/**
  * Default precision CAD starter project with a multi-part mechanical lamp/arm assembly + 2D reference footprint.
  */
 export function createStarterProject(): CADProject {
